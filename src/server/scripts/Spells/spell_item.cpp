@@ -30,8 +30,6 @@
 #include "Battleground.h"
 #include "Chat.h"
 #include "CreatureTextMgr.h"
-#include "Creature.h"
-#include "GridNotifiers.h"
 #include "spell_common.h"
 #include "Random.h"
 
@@ -2901,7 +2899,7 @@ class spell_item_summon_sword_dancers : public SpellScript
             for (uint32 i = 0; i < 4; i++)
             {
                 GetPositionWithDistInOrientation(caster, 3.5f, Position::NormalizeOrientation(faceOri + i * (M_PI / 2)), x, y);
-                caster->SummonCreature(NPC_SWORD_DANCER_A + i, x, y, caster->GetPositionZ(), Position::NormalizeOrientation(faceOri + i * (M_PI / 2) - M_PI), TEMPSUMMON_TIMED_DESPAWN, Milliseconds(18 * IN_MILLISECONDS));
+                caster->SummonCreature(NPC_SWORD_DANCER_A + i, x, y, caster->GetPositionZ(), Position::NormalizeOrientation(faceOri + i * (M_PI / 2) - M_PI), TEMPSUMMON_TIMED_DESPAWN, Milliseconds{ 18000 });
             }
         }
     }
@@ -3469,7 +3467,6 @@ class spell_item_multistrike_trinket_heal : public spell_item_multistrike_trinke
 class spell_item_cooldown_reduce_trinket : public AuraScript
 {
     PrepareAuraScript(spell_item_cooldown_reduce_trinket);
-
     uint32 spellId = 0;
 
     bool Load() override
@@ -3477,22 +3474,107 @@ class spell_item_cooldown_reduce_trinket : public AuraScript
         return GetOwner()->GetTypeId() == TYPEID_PLAYER;
     }
 
-    void HandleApply(AuraEffect const* effect, AuraEffectHandleModes)
+    float GetReadinessPct()
+    {
+        Player* player = GetUnitOwner()->ToPlayer();
+        if (!player)
+            return 44.0f;
+
+        uint32 auraSpellId = GetId();
+
+        Item* item = player->GetItemByGuid(GetAura()->GetCastItemGUID());
+
+        if (!item)
+        {
+            for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+            {
+                Item* equipped = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+                if (!equipped)
+                    continue;
+
+                ItemTemplate const* tmpl = equipped->GetTemplate();
+                if (tmpl->Spells[0].SpellId == (int32)auraSpellId || tmpl->Spells[1].SpellId == (int32)auraSpellId)
+                {
+                    item = equipped;
+                    break;
+                }
+            }
+        }
+
+        if (!item)
+            return 44.0f;
+
+        uint32 ilvl = item->GetTemplate()->ItemLevel;
+        switch (ilvl)
+        {
+        case 528: return 31.0f;
+        case 532: return 32.0f;
+        case 536: return 33.0f;
+        case 540: return 35.0f;
+        case 544: return 36.0f;
+        case 548: return 37.0f;
+        case 552: return 39.0f;
+        case 553: return 39.0f;
+        case 556: return 40.0f;
+        case 557: return 41.0f;
+        case 559: return 41.0f;
+        case 561: return 42.0f;
+        case 563: return 43.0f;
+        case 565: return 44.0f;
+        case 566: return 44.0f;
+        case 567: return 45.0f;
+        case 569: return 45.0f;
+        case 570: return 48.0f;
+        case 571: return 46.0f;
+        case 572: return 47.0f;
+        case 574: return 50.0f;
+        case 575: return 48.0f;
+        case 576: return 49.0f;
+        case 578: return 49.0f;
+        case 580: return 50.0f;
+        case 582: return 51.0f;
+        case 584: return 52.0f;
+        case 588: return 54.0f;
+        default:  return 44.0f;
+        }
+    }
+
+    void HandleApply(AuraEffect const* /*effect*/, AuraEffectHandleModes)
     {
         spellId = GetSpell();
-        if (spellId)
-        {
-            float amount = -(1.0f - 1.0f / (1.0f + effect->GetFloatAmount() / 100.0f)) * 100.0f;
-            GetUnitOwner()->CastSpell(GetUnitOwner(), spellId, true);
-            if (AuraEffect* spellMod = GetUnitOwner()->GetAuraEffect(spellId, EFFECT_0))
-                spellMod->ChangeAmount(amount);
-        }
+        if (!spellId)
+            return;
+
+        float pct = GetReadinessPct();
+        float amount = -(1.0f - 1.0f / (1.0f + pct / 100.0f)) * 100.0f;
+
+        GetUnitOwner()->RemoveAurasDueToSpell(spellId);
+        GetUnitOwner()->CastSpell(GetUnitOwner(), spellId, true);
+
+        if (AuraEffect* spellMod = GetUnitOwner()->GetAuraEffect(spellId, EFFECT_0))
+            spellMod->ChangeAmount(amount);
     }
 
     void HandleRemove(AuraEffect const*, AuraEffectHandleModes)
     {
-        if (spellId)
-            GetUnitOwner()->RemoveAurasDueToSpell(spellId);
+        uint32 sId = GetSpell();
+        if (sId)
+            GetUnitOwner()->RemoveAurasDueToSpell(sId);
+    }
+
+    void HandleProcRecalc(AuraEffect const* /*aurEff*/, ProcEventInfo& /*eventInfo*/)
+    {
+        if (!spellId)
+            spellId = GetSpell();
+
+        if (!spellId)
+            return;
+
+        float pct = GetReadinessPct();
+        float amount = -(1.0f - 1.0f / (1.0f + pct / 100.0f)) * 100.0f;
+
+        if (AuraEffect* spellMod = GetUnitOwner()->GetAuraEffect(spellId, EFFECT_0))
+            spellMod->ChangeAmount(amount);
     }
 
     virtual uint32 GetSpell() = 0;
@@ -3500,7 +3582,8 @@ class spell_item_cooldown_reduce_trinket : public AuraScript
     void Register() override
     {
         OnEffectApply += AuraEffectApplyFn(spell_item_cooldown_reduce_trinket::HandleApply, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
-        OnEffectRemove += AuraEffectApplyFn(spell_item_cooldown_reduce_trinket::HandleRemove, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
+        OnEffectRemove += AuraEffectRemoveFn(spell_item_cooldown_reduce_trinket::HandleRemove, EFFECT_0, SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
+        OnEffectProc += AuraEffectProcFn(spell_item_cooldown_reduce_trinket::HandleProcRecalc, EFFECT_1, SPELL_AURA_PROC_TRIGGER_SPELL);
     }
 };
 
@@ -3557,6 +3640,194 @@ class spell_item_vial_of_living_corruption : public spell_item_cooldown_reduce_t
             case SPEC_WARRIOR_PROTECTION:   return 145992;
         }
         return 0;
+    }
+};
+
+class playerscript_readiness_trinket_fix : public PlayerScript
+{
+public:
+    playerscript_readiness_trinket_fix() : PlayerScript("playerscript_readiness_trinket_fix") {}
+
+    void OnLogin(Player* player) override
+    {
+        RefreshReadiness(player);
+    }
+
+    void OnEquipChanged(Player* player, uint32 /*item*/) override
+    {
+        RefreshReadiness(player);
+    }
+
+    void OnLogout(Player* player) override
+    {
+        static const uint32 trinketPassives[] = { PASSIVE_EVIL_EYE, PASSIVE_ASSURANCE, PASSIVE_VIAL };
+        static const uint32 allCdrSpells[] = {
+            145958, 145959, 145960, 145961, 145962, 145964, 145965, 145966,
+            145967, 145969, 145976, 145978, 145983, 145984, 145985, 145986,
+            145990, 145991, 145992
+        };
+
+        // Strip everything before save so character_aura stays clean
+        for (uint32 passiveSpell : trinketPassives)
+            player->RemoveAurasDueToSpell(passiveSpell);
+
+        for (uint32 cdrSpell : allCdrSpells)
+            player->RemoveAurasDueToSpell(cdrSpell);
+    }
+
+private:
+    static constexpr uint32 PASSIVE_EVIL_EYE = 145955;
+    static constexpr uint32 PASSIVE_ASSURANCE = 146019;
+    static constexpr uint32 PASSIVE_VIAL = 146025;
+
+    void RefreshReadiness(Player* player)
+    {
+        static const uint32 trinketPassives[] = { PASSIVE_EVIL_EYE, PASSIVE_ASSURANCE, PASSIVE_VIAL };
+        static const uint32 allCdrSpells[] = {
+            145958, 145959, 145960, 145961, 145962, 145964, 145965, 145966,
+            145967, 145969, 145976, 145978, 145983, 145984, 145985, 145986,
+            145990, 145991, 145992
+        };
+
+        // Step 1: check which trinket passives are actually equipped
+        bool actuallyEquipped[3] = { false, false, false };
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        {
+            Item* equipped = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!equipped)
+                continue;
+
+            ItemTemplate const* tmpl = equipped->GetTemplate();
+            for (size_t i = 0; i < 3; ++i)
+            {
+                uint32 passiveSpell = trinketPassives[i];
+                if (tmpl->Spells[0].SpellId == (int32)passiveSpell || tmpl->Spells[1].SpellId == (int32)passiveSpell)
+                    actuallyEquipped[i] = true;
+            }
+        }
+
+        // Step 2: remove stale passive auras not matching equipped items
+        for (size_t i = 0; i < 3; ++i)
+            if (!actuallyEquipped[i])
+                player->RemoveAurasDueToSpell(trinketPassives[i]);
+
+        // Step 3: remove all CDR auras (will reapply below if needed)
+        for (uint32 cdrSpell : allCdrSpells)
+            player->RemoveAurasDueToSpell(cdrSpell);
+
+        // Step 4: reapply CDR only for genuinely equipped trinkets
+        bool anyApplied = false;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            if (!actuallyEquipped[i])
+                continue;
+
+            uint32 passiveSpell = trinketPassives[i];
+            uint32 cdrSpellId = GetCdrSpellForPassive(passiveSpell, player);
+            if (!cdrSpellId)
+                continue;
+
+            float pct = GetReadinessPctForPassive(player, passiveSpell);
+            float amount = -(1.0f - 1.0f / (1.0f + pct / 100.0f)) * 100.0f;
+
+            player->CastSpell(player, cdrSpellId, true);
+
+            if (AuraEffect* spellMod = player->GetAuraEffect(cdrSpellId, EFFECT_0))
+                spellMod->ChangeAmount(amount);
+
+            anyApplied = true;
+        }
+    }
+
+    uint32 GetCdrSpellForPassive(uint32 passiveSpell, Player* player)
+    {
+        switch (passiveSpell)
+        {
+        case PASSIVE_EVIL_EYE:
+            switch (player->GetSpecialization())
+            {
+            case SPEC_DEATH_KNIGHT_FROST:   return 145959;
+            case SPEC_DEATH_KNIGHT_UNHOLY:  return 145960;
+            case SPEC_DRUID_FERAL:          return 145961;
+            case SPEC_PALADIN_RETRIBUTION:  return 145978;
+            case SPEC_WARRIOR_ARMS:         return 145990;
+            case SPEC_WARRIOR_FURY:         return 145991;
+            }
+            break;
+        case PASSIVE_ASSURANCE:
+            switch (player->GetSpecialization())
+            {
+            case SPEC_DRUID_FERAL:          return 145961;
+            case SPEC_HUNTER_BEAST_MASTERY: return 145964;
+            case SPEC_HUNTER_MARKSMANSHIP:  return 145965;
+            case SPEC_HUNTER_SURVIVAL:      return 145966;
+            case SPEC_MONK_WINDWALKER:      return 145969;
+            case SPEC_ROGUE_ASSASSINATION:  return 145983;
+            case SPEC_ROGUE_COMBAT:         return 145984;
+            case SPEC_ROGUE_SUBTLETY:       return 145985;
+            case SPEC_SHAMAN_ENHANCEMENT:   return 145986;
+            }
+            break;
+        case PASSIVE_VIAL:
+            switch (player->GetSpecialization())
+            {
+            case SPEC_DEATH_KNIGHT_BLOOD:   return 145958;
+            case SPEC_DRUID_GUARDIAN:       return 145962;
+            case SPEC_MONK_BREWMASTER:      return 145967;
+            case SPEC_PALADIN_PROTECTION:   return 145976;
+            case SPEC_WARRIOR_PROTECTION:   return 145992;
+            }
+            break;
+        }
+        return 0;
+    }
+
+    float GetReadinessPctForPassive(Player* player, uint32 passiveSpell)
+    {
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        {
+            Item* equipped = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!equipped)
+                continue;
+
+            ItemTemplate const* tmpl = equipped->GetTemplate();
+            if (tmpl->Spells[0].SpellId == (int32)passiveSpell || tmpl->Spells[1].SpellId == (int32)passiveSpell)
+            {
+                switch (tmpl->ItemLevel)
+                {
+                case 528: return 31.0f;
+                case 532: return 32.0f;
+                case 536: return 33.0f;
+                case 540: return 35.0f;
+                case 544: return 36.0f;
+                case 548: return 37.0f;
+                case 552: return 39.0f;
+                case 553: return 39.0f;
+                case 556: return 40.0f;
+                case 557: return 41.0f;
+                case 559: return 41.0f;
+                case 561: return 42.0f;
+                case 563: return 43.0f;
+                case 565: return 44.0f;
+                case 566: return 44.0f;
+                case 567: return 45.0f;
+                case 569: return 45.0f;
+                case 570: return 48.0f;
+                case 571: return 46.0f;
+                case 572: return 47.0f;
+                case 574: return 50.0f;
+                case 575: return 48.0f;
+                case 576: return 49.0f;
+                case 578: return 49.0f;
+                case 580: return 50.0f;
+                case 582: return 51.0f;
+                case 584: return 52.0f;
+                case 588: return 54.0f;
+                default:  return 44.0f;
+                }
+            }
+        }
+        return 44.0f;
     }
 };
 
@@ -4464,48 +4735,151 @@ class spell_item_fate_rune_of_unsurpassed_vigor : public AuraScript
     }
 };
 
-// 84421 - Loot-A-Rang
-class spell_item_loot_a_rang : public SpellScript
+// 101056 - Wrath of Tarecgosa (Dragonwrath, Tarecgosa's Rest)
+enum WrathOfTarecgosa
 {
-    PrepareSpellScript(spell_item_loot_a_rang);
+    SPELL_WRATH_OF_TARECGOSA_PASSIVE = 101056,
+    SPELL_WRATH_OF_TARECGOSA_DAMAGE = 101085,
+};
 
-    void HandleDummy(SpellEffIndex /*effIndex*/)
+class spell_item_wrath_of_tarecgosa : public AuraScript
+{
+    PrepareAuraScript(spell_item_wrath_of_tarecgosa);
+
+    bool CheckProc(ProcEventInfo& eventInfo)
     {
-        if (Player* player = GetCaster()->ToPlayer())
+        if (!eventInfo.GetDamageInfo())
+            return false;
+        if (!eventInfo.GetSpellInfo())
+            return false;
+        if (eventInfo.GetSpellInfo()->IsAoESpell())
+            return false;
+        if (!eventInfo.GetDamageInfo()->GetDamage())
+            return false;
+        return roll_chance_f(8.0f);
+    }
+
+    void HandleProc(ProcEventInfo& eventInfo)
+    {
+        Unit* caster = GetUnitOwner();
+        Unit* target = eventInfo.GetActionTarget();
+        if (!caster || !target)
+            return;
+
+        int32 damage = (int32)eventInfo.GetDamageInfo()->GetDamage();
+        if (!damage)
+            return;
+
+        caster->CastCustomSpell(SPELL_WRATH_OF_TARECGOSA_DAMAGE, SPELLVALUE_BASE_POINT0, damage, target, true);
+    }
+
+    void Register() override
+    {
+        DoCheckProc += AuraCheckProcFn(spell_item_wrath_of_tarecgosa::CheckProc);
+        OnProc += AuraProcFn(spell_item_wrath_of_tarecgosa::HandleProc);
+    }
+};
+
+
+
+// 107810 / 109841 / 109839 - Gurthalak, Voice of the Deeps
+enum GurthalakVoiceOfTheDeeps
+{
+    SPELL_GURTHALAK_NORMAL = 107810,
+    SPELL_GURTHALAK_HEROIC = 109841,
+    SPELL_GURTHALAK_LFR = 109839,
+    SPELL_SUMMON_TENTACLE_N = 107818,
+    SPELL_SUMMON_TENTACLE_H = 109840,
+    SPELL_SUMMON_TENTACLE_LFR = 109838,
+    NPC_TENTACLE_NORMAL = 57220,
+    NPC_TENTACLE_HEROIC = 58078,
+    NPC_TENTACLE_LFR = 58077,
+    SPELL_TENTACLE_MIND_FLAY = 52586,
+};
+
+class spell_item_gurthalak : public AuraScript
+{
+    PrepareAuraScript(spell_item_gurthalak);
+
+    void HandleProc(ProcEventInfo& eventInfo)
+    {
+        Unit* caster = GetUnitOwner();
+        if (!caster)
+            return;
+
+        uint32 summonSpell = 0;
+        switch (GetId())
         {
-            std::list<Creature*> corpses;
-            auto check = [=](Creature const* creature)
-            {
-                if (creature->IsAlive())
-                    return false;
-                if (!player->IsWithinDist(creature, 40.0f))
-                    return false;
-                return player->IsAllowedToLoot(creature);
-            };
-            Trinity::CreatureListSearcher<decltype(check)> searcher{ player, corpses, check };
-            player->VisitNearbyGridObject(40.0f, searcher);
+        case SPELL_GURTHALAK_NORMAL: summonSpell = SPELL_SUMMON_TENTACLE_N;   break;
+        case SPELL_GURTHALAK_HEROIC: summonSpell = SPELL_SUMMON_TENTACLE_H;   break;
+        case SPELL_GURTHALAK_LFR:    summonSpell = SPELL_SUMMON_TENTACLE_LFR; break;
+        }
 
-            // find the nearest corpse
-            Creature* nearest = nullptr;
-            float minDist = 40.0f;
-            for (Creature* c : corpses)
+        if (summonSpell)
+            caster->CastSpell(caster, summonSpell, true);
+    }
+
+    void Register() override
+    {
+        OnProc += AuraProcFn(spell_item_gurthalak::HandleProc);
+    }
+}; 
+
+// 57220, 58077, 58078 - Tentacle of the Old Ones
+struct npc_tentacle_of_the_old_ones : public ScriptedAI
+{
+    npc_tentacle_of_the_old_ones(Creature* creature) : ScriptedAI(creature) {}
+
+    void JustAppeared() override
+    {
+        if (Unit* summoner = me->GetOwner())
+        {
+            Unit* target = summoner->GetVictim();
+            if (target)
             {
-                float dist = player->GetExactDist(c);
-                if (dist < minDist)
-                {
-                    minDist = dist;
-                    nearest = c;
-                }
+                me->AttackStop();
+                me->SetReactState(REACT_PASSIVE);
+                me->GetThreatManager().AddThreat(target, 1.0f);
+                me->SetInCombatWith(target);
+                DoCast(target, SPELL_TENTACLE_MIND_FLAY);
             }
+        }
+        me->DespawnOrUnsummon(12000);
+    }
 
-            if (nearest)
-                player->SendLoot(nearest->GetGUID(), LOOT_CORPSE, true);
+    void UpdateAI(uint32 /*diff*/) override
+    {
+        if (!UpdateVictim())
+            return;
+
+        if (me->HasUnitState(UNIT_STATE_CASTING))
+            return;
+
+        if (Unit* victim = me->GetVictim())
+            DoCast(victim, SPELL_TENTACLE_MIND_FLAY);
+    }
+};
+
+// 52586 - Mind Flay (Tentacle of the Old Ones)
+class spell_item_tentacle_mind_flay : public AuraScript
+{
+    PrepareAuraScript(spell_item_tentacle_mind_flay);
+
+    void CalculateAmount(AuraEffect const* /*aurEff*/, float& amount, bool& /*canBeRecalculated*/)
+    {
+        Unit* caster = GetCaster();
+        if (!caster)
+            return;
+
+        if (Unit* owner = caster->GetOwner())
+        {
+            amount = owner->GetMaxHealth() * 0.025f;
         }
     }
 
     void Register() override
     {
-        OnEffectHit += SpellEffectFn(spell_item_loot_a_rang::HandleDummy, EFFECT_0, SPELL_EFFECT_CREATE_ITEM);
+        DoEffectCalcAmount += AuraEffectCalcAmountFn(spell_item_tentacle_mind_flay::CalculateAmount, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE);
     }
 };
 
@@ -4635,5 +5009,11 @@ void AddSC_item_spell_scripts()
     //RegisterSpellScript(spell_item_echoes_of_light);
     new spell_script<spell_item_echoes_of_light>("spell_item_echoes_of_light");
     new aura_script<spell_item_fate_rune_of_unsurpassed_vigor>("spell_item_fate_rune_of_unsurpassed_vigor");
-    new spell_script<spell_item_loot_a_rang>("spell_item_loot_a_rang");
+    
+
+    new aura_script<spell_item_wrath_of_tarecgosa>("spell_item_wrath_of_tarecgosa");
+    new aura_script<spell_item_gurthalak>("spell_item_gurthalak");
+    RegisterCreatureAI(npc_tentacle_of_the_old_ones);
+    new aura_script<spell_item_tentacle_mind_flay>("spell_item_tentacle_mind_flay");
+    new playerscript_readiness_trinket_fix();
 }
