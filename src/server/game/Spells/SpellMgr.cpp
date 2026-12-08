@@ -2866,7 +2866,7 @@ void SpellMgr::LoadSpellInfoCustomAttributes()
                 case 6785: // Ravage
                 case 21987: // Lash of Pain
                 case 58563: // Assassinate Restless Lookout
-                    spellInfo->AttributesCu |= SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET;
+                    //spellInfo->AttributesCu |= SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET;
                     break;
                 case 26029: // Dark Glare
                 case 37433: // Spout
