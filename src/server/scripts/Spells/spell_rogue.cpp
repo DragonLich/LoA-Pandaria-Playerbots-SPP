@@ -154,6 +154,9 @@ enum RogueSpells
     SPELL_ROGUE_AMBUSH                           = 8676,
     SPELL_ROGUE_GLYPH_OF_KICK                    = 56805,
     SPELL_ROGUE_SHROUD_OF_CONCEALMENT            = 114018,
+    SPELL_ROG_SHADOWS_OF_DESTROYER               = 109941,
+    SPELL_ROG_FURY_OF_DESTROYER                  = 109949,
+    SPELL_ROG_FURY_OF_DESTROYER_2                = 109950,
 };
 
 // Called by Expose Armor - 8647
@@ -2644,9 +2647,9 @@ class spell_rog_cloak_and_dagger : public SpellScript
                     return SPELL_FAILED_ROOTED;
             }
         }
-        else if (GetSpellInfo()->Id == SPELL_ROGUE_AMBUSH)
-            if (GetExplTargetUnit() && GetExplTargetUnit()->HasInArc(M_PI, GetCaster()))
-                return SPELL_FAILED_NOT_BEHIND;
+        //else if (GetSpellInfo()->Id == SPELL_ROGUE_AMBUSH)
+        //    if (GetExplTargetUnit() && GetExplTargetUnit()->HasInArc(M_PI, GetCaster()))
+        //        return SPELL_FAILED_NOT_BEHIND;
 
         return SPELL_CAST_OK;
     }
@@ -2774,6 +2777,91 @@ class spell_rog_master_of_subtlety : public AuraScript
     }
 };
 
+// 109941 - Shadows of the Destroyer
+class spell_rog_shadows_of_destroyer : public AuraScript
+{
+    PrepareAuraScript(spell_rog_shadows_of_destroyer);
+
+    void HandleApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        uint8 stacks = GetStackAmount();
+        if (stacks <= 30)
+            return;
+
+        float chance = (float)(stacks - 30) * (100.0f / 20.0f);
+        if (roll_chance_f(chance))
+        {
+            Player* rogue = GetUnitOwner()->ToPlayer();
+            if (!rogue)
+                return;
+
+            rogue->RemoveAurasDueToSpell(SPELL_ROG_SHADOWS_OF_DESTROYER);
+
+            Unit* target = rogue->GetComboTarget();
+            if (!target)
+                target = rogue->GetVictim();
+
+            if (target)
+            {
+                rogue->CastSpell(target, SPELL_ROG_FURY_OF_DESTROYER_2, true); // immediate 5 combo points
+                rogue->CastSpell(target, SPELL_ROG_FURY_OF_DESTROYER, true);   // 6s buff + combo points
+            }
+            else
+                rogue->CastSpell(rogue, SPELL_ROG_FURY_OF_DESTROYER, true); // fallback
+        }
+    }
+
+    void Register() override
+    {
+        AfterEffectApply += AuraEffectApplyFn(spell_rog_shadows_of_destroyer::HandleApply,
+            EFFECT_0, SPELL_AURA_MOD_STAT, AURA_EFFECT_HANDLE_REAL_OR_REAPPLY_MASK);
+    }
+};
+
+// 109949 - Fury of the Destroyer (buff)
+class spell_rog_fury_of_destroyer_buff : public AuraScript
+{
+    PrepareAuraScript(spell_rog_fury_of_destroyer_buff);
+
+    void HandleProc(ProcEventInfo& eventInfo)
+    {
+        if (!eventInfo.GetSpellInfo())
+            return;
+
+        switch (eventInfo.GetSpellInfo()->Id)
+        {
+        case 408:    // Kidney Shot
+        case 1943:   // Rupture
+        case 2098:   // Eviscerate
+        case 5171:   // Slice and Dice
+        case 8647:   // Expose Armor
+        case 26679:  // Deadly Throw
+        case 32645:  // Envenom
+        case 73651:  // Recuperate
+        case 121411: // Crimson Tempest
+        {
+            Player* rogue = GetUnitOwner()->ToPlayer();
+            if (!rogue)
+                return;
+            Unit* target = rogue->GetComboTarget();
+            if (!target)
+                target = rogue->GetVictim();
+            if (!target)
+                return;
+            rogue->CastSpell(target, SPELL_ROG_FURY_OF_DESTROYER_2, true);
+            break;
+        }
+        default:
+            return;
+        }
+    }
+
+    void Register() override
+    {
+        OnProc += AuraProcFn(spell_rog_fury_of_destroyer_buff::HandleProc);
+    }
+};
+
 void AddSC_rogue_spell_scripts()
 {
     new spell_rog_glyph_of_expose_armor();
@@ -2854,4 +2942,7 @@ void AddSC_rogue_spell_scripts()
     new spell_script<spell_rog_duration_check>("spell_rog_duration_check");
     new spell_script<spell_rog_shadowstep>("spell_rog_shadowstep");
     new aura_script<spell_rog_master_of_subtlety>("spell_rog_master_of_subtlety");
+
+    new aura_script<spell_rog_shadows_of_destroyer>("spell_rog_shadows_of_destroyer");
+    new aura_script<spell_rog_fury_of_destroyer_buff>("spell_rog_fury_of_destroyer_buff");
 }

@@ -25455,7 +25455,24 @@ void Player::AddComboPoints(Unit* target, int8 count, Spell* spell)
     }
     else
     {
-        m_comboPoints = std::max<int8>(std::min<int8>(m_comboPoints + count, 5), 0);
+        int32 const total = int32(m_comboPoints) + count;
+        if (count > 0 && total > 5 && HasAura(114015))
+        {
+            m_comboPoints = 5;
+
+            Aura* anticipation = GetAura(115189);
+            if (!anticipation)
+            {
+                CastSpell(this, 115189, true);
+                anticipation = GetAura(115189);
+                if (anticipation)
+                    anticipation->SetStackAmount(std::min<int32>(total - 5, 5));
+            }
+            else
+                anticipation->SetStackAmount(std::min<int32>(anticipation->GetStackAmount() + total - 5, 5));
+        }
+        else
+            m_comboPoints = std::max<int32>(std::min<int32>(total, 5), 0);
     }
 
     SendComboPoints();
