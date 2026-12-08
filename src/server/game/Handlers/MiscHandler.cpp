@@ -15,6 +15,8 @@
 * with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <algorithm>
+#include <iterator>
 #include <mutex>
 #include "AccountMgr.h"
 #include "RBAC.h"
@@ -428,7 +430,7 @@ void WorldSession::HandleWhoOpcode(WorldPacket& recvData)
 
         std::string aname;
         if (AreaTableEntry const* areaEntry = sAreaTableStore.LookupEntry(zoneId))
-            aname = areaEntry->area_name[GetSessionDbcLocale()];
+            aname = areaEntry->area_name;
 
         bool s_show = true;
         for (uint32 i = 0; i < wordCount; ++i)
@@ -1902,17 +1904,24 @@ void WorldSession::HandleTimeSyncResp(WorldPacket& recvData)
     uint32 counter, clientTicks;
     recvData >> counter >> clientTicks;
 
-    if (counter != _player->m_timeSyncQueue.front())
-        TC_LOG_DEBUG("network", "Wrong time sync counter from player %s (cheater?)", _player->GetName().c_str());
+    if (!_player)
+        return;
+
+    auto& pending = _player->m_timeSyncQueue;
+    auto match = std::find_if(pending.begin(), pending.end(), [counter](auto const& probe) { return probe.counter == counter; });
+    if (match == pending.end())
+        return;
+
+    uint32 const serverTimeAtSent = match->sentAt;
+    pending.erase(pending.begin(), std::next(match));
 
     TC_LOG_DEBUG("network", "Time sync received: counter %u, client ticks %u, time since last sync %u", counter, clientTicks, clientTicks - _player->m_timeSyncClient);
 
-    uint32 ourTicks = clientTicks + (getMSTime() - _player->m_timeSyncServer);
+    uint32 ourTicks = clientTicks + (getMSTime() - serverTimeAtSent);
 
     // diff should be small
     TC_LOG_DEBUG("network", "Our ticks: %u, diff %u, latency %u", ourTicks, ourTicks - clientTicks, GetLatency());
 
-    uint32 serverTimeAtSent = _player->m_timeSyncServer;
     uint32 roundTripDuration = getMSTimeDiff(serverTimeAtSent, getMSTime());
     uint32 lagDelay = roundTripDuration / 2;
 
@@ -1931,7 +1940,6 @@ void WorldSession::HandleTimeSyncResp(WorldPacket& recvData)
     ComputeNewClockDelta();
 
     _player->m_timeSyncClient = clientTicks;
-    _player->m_timeSyncQueue.pop();
 }
 
 void WorldSession::HandleResetInstancesOpcode(WorldPacket& /*recvData*/)
@@ -2080,7 +2088,9 @@ void WorldSession::HandleCancelMountAuraOpcode(WorldPacket& /*recvData*/)
         return;
     }
 
-    _player->RemoveAurasByType(SPELL_AURA_MOUNTED); // Calls Dismount()
+    // As AzerothCore: dismount first, so a mount flag or display left without a mount aura behind it is cleared too
+    _player->Dismount();
+    _player->RemoveAurasByType(SPELL_AURA_MOUNTED);
 }
 
 void WorldSession::HandleMoveSetCanFlyAckOpcode(WorldPacket& recvData)
