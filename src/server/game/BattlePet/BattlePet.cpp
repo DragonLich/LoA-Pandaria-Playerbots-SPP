@@ -24,6 +24,7 @@
 #include "BattlePetAbilityEffect.h"
 #include "BattlePetSpawnMgr.h"
 #include "PetBattle.h"
+#include <cmath>
 
 BattlePet::~BattlePet()
 {
@@ -78,8 +79,8 @@ void BattlePet::InitialiseStates(bool newBattlePet)
             continue;
 
         // handle main stat states
-        if (IsMainStatState(breedStateEntry->StateId))
-            m_mainStates[breedStateEntry->StateId - BATTLE_PET_STATE_STAT_POWER] += breedStateEntry->Modifier;
+        if (!IsMainStatState(breedStateEntry->StateId))
+            States[breedStateEntry->StateId] += breedStateEntry->Modifier;
         // other states
         else
             States[breedStateEntry->StateId] += breedStateEntry->Modifier;
@@ -96,20 +97,30 @@ void BattlePet::InitialiseStates(bool newBattlePet)
             continue;
 
         // handle main stat states
-        if (IsMainStatState(speciesStateEntry->StateId))
-            m_mainStates[speciesStateEntry->StateId - BATTLE_PET_STATE_STAT_POWER] += speciesStateEntry->Modifier;
+        if (!IsMainStatState(speciesStateEntry->StateId))
+            States[speciesStateEntry->StateId] += speciesStateEntry->Modifier;
         else
         // other states
             States[speciesStateEntry->StateId] += speciesStateEntry->Modifier;
     }
 
     // apply quality modifier
-    for (uint8 i = 0; i < BATTLE_PET_MAX_MAIN_STATES; i++)
+    float qualityMod = 1.0f;
+    switch (m_quality)
     {
-        auto breedQualityEntry = sBattlePetBreedQualityStore.LookupEntry(7 + m_quality);
-        ASSERT(breedQualityEntry);
+        case 1: qualityMod = 1.1f; break; // Common
+        case 2: qualityMod = 1.2f; break; // Uncommon
+        case 3: qualityMod = 1.3f; break; // Rare
+        default: break;                  // Poor
+    }
 
-        m_mainStates[i] *= breedQualityEntry->Multiplier;
+    for (uint8 i = 0; i < BATTLE_PET_MAX_MAIN_STATES; ++i)
+    {
+        uint16 const stateId = BATTLE_PET_STATE_STAT_POWER + i;
+        float const speciesStat = BattlePetSpeciesMainStat(stateId, m_species);
+        float const breedBonus = BattlePetBreedMainStatModifier(stateId, m_breed);
+        m_mainStates[i] = static_cast<int32>(
+            std::lround((speciesStat + breedBonus) * qualityMod * 100.0f));
     }
 
     // calculate main stats
@@ -195,7 +206,7 @@ void BattlePet::CalculateStats(bool currentHealth)
     // calculate health
     m_maxHealth = (10000 + (States[BATTLE_PET_STATE_STAT_STAMINA] * 5) * m_level) / 100;
 
-    if (currentHealth)
+    if (currentHealth || m_curHealth > m_maxHealth)
         m_curHealth = m_maxHealth;
 
     // flag battle pet for save

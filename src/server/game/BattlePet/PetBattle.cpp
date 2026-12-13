@@ -771,6 +771,21 @@ bool PetBattle::Cast(BattlePet* caster, uint32 abilityId, uint8 turn, int8 procT
         }
     }
 
+    constexpr uint32 Quills = 184;
+    constexpr uint32 SlicingWind = 420;
+    constexpr uint32 DamageEffect = 24;
+    constexpr uint32 ChanceDamageEffect = 164;
+
+    BattlePet* multiHitTarget = nullptr;
+    if ((abilityId == Quills || abilityId == SlicingWind) &&
+        procType == PET_BATTLE_ABILITY_PROC_ON_NONE)
+    {
+        multiHitTarget = m_teams[!caster->GetTeamIndex()]->GetActivePet();
+    }
+
+    uint32 const firstHitEffect = abilityId == Quills ? 368 : 690;
+    int32 multiHitRoll = 0;
+
     // handle ability effects
     for (uint32 i = 0; i < sBattlePetAbilityTurnStore.GetNumRows(); i++)
     {
@@ -797,6 +812,22 @@ bool PetBattle::Cast(BattlePet* caster, uint32 abilityId, uint8 turn, int8 procT
             if (abilityEffectEntry->AbilityTurnId != abilityTurnEntry->Id)
                 continue;
 
+            BattlePetAbilityEffectEntry bonusHit{};
+            if (multiHitTarget && abilityEffectEntry->EffectProperty == ChanceDamageEffect)
+            {
+                if (!multiHitRoll || multiHitRoll > abilityEffectEntry->Properties[1] ||
+                    !multiHitTarget->IsAlive() || !multiHitTarget->GetCurrentHealth())
+                    continue;
+
+                bonusHit = *abilityEffectEntry;
+                bonusHit.EffectProperty = DamageEffect;
+                bonusHit.Properties[1] = 100;
+                abilityEffectEntry = &bonusHit;
+            }
+
+            bool const firstHit = multiHitTarget && abilityEffectEntry->Id == firstHitEffect;
+            uint16 const healthBefore = firstHit ? multiHitTarget->GetCurrentHealth() : 0;
+
             // initialise ability effect
             BattlePetAbilityEffect abilityEffect;
             abilityEffect.SetAbilityInfo(abilityId, abilityEffectEntry, abilityEntry->FamilyId);
@@ -805,6 +836,9 @@ bool PetBattle::Cast(BattlePet* caster, uint32 abilityId, uint8 turn, int8 procT
 
             abilityEffect.AddTargets();
             abilityEffect.Execute();
+
+            if (firstHit && multiHitTarget->GetCurrentHealth() < healthBefore)
+                multiHitRoll = urand(1, 100); 
         }
     }
 
