@@ -432,7 +432,7 @@ void BattlePetMgr::Create(uint32 speciesId, uint8 level, uint8 breed, uint8 qual
     if (!breed)
         breed = sObjectMgr->BattlePetGetRandomBreed(speciesId);
 
-    if (!quality)
+    if (quality == BATTLE_PET_QUALITY_RANDOM)
         quality = sObjectMgr->BattlePetGetRandomQuality(speciesId);
 
     BattlePet* battlePet = new BattlePet(id, speciesId, battlePetEntry->FamilyId, level, quality, breed, m_owner);

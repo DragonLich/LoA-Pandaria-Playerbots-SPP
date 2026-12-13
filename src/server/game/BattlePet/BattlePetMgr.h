@@ -30,6 +30,7 @@ enum
     BATTLE_PET_MAX_JOURNAL_PETS    = 1000,
     BATTLE_PET_MAX_LOADOUT_SLOTS   = 3,
     BATTLE_PET_CAGE_ITEM_ID        = 82800,
+    BATTLE_PET_QUALITY_RANDOM      = 0xFF,
 };
 
 enum BattlePetLoadoutSlots
@@ -108,7 +109,7 @@ public:
     uint8 GetLoadoutFlags() const { return m_loadoutFlags; };
     void SetLoadoutFlag(uint8 flag);
 
-    void Create(uint32 speciesId, uint8 level = 1, uint8 breed = 0, uint8 quality = 0, bool ignoreChecks = false);
+    void Create(uint32 speciesId, uint8 level = 1, uint8 breed = 0, uint8 quality = BATTLE_PET_QUALITY_RANDOM, bool ignoreChecks = false);
     void Delete(BattlePet* battlePet);
     void CageBattlePet(ObjectGuid guid);
 
