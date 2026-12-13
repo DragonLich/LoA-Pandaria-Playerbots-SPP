@@ -89,6 +89,12 @@ SET `ItemLevel` = 390, `RequiredLevel` = 85,
     `socketBonus` = 0
 WHERE `entry` = 78487;
 
+DELETE FROM `spell_script_names`
+WHERE (`spell_id`, `ScriptName`) IN (
+    (109941, 'spell_rog_shadows_of_destroyer'),
+    (109949, 'spell_rog_fury_of_destroyer_buff')
+);
+
 INSERT INTO `spell_script_names` (`spell_id`, `ScriptName`) VALUES (109941, 'spell_rog_shadows_of_destroyer');
 INSERT INTO `spell_script_names` (`spell_id`, `ScriptName`) VALUES (109949, 'spell_rog_fury_of_destroyer_buff');
 
