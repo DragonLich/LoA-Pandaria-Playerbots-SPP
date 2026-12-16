@@ -14637,8 +14637,12 @@ void Player::UpdateEnchantTime(uint32 time)
         }
         else if (itr->leftduration <= time)
         {
-            ApplyEnchantment(itr->item, itr->slot, false, false);
-            itr->item->ClearEnchantment(itr->slot);
+            // Use the timer owner even if it cannot be found through ObjectAccessor.
+            if (itr->item->GetOwnerGUID() == GetGUID())
+            {
+                ApplyEnchantment(itr->item, itr->slot, false, false);
+                itr->item->ClearEnchantment(itr->slot, this);
+            }
             next = m_enchantDuration.erase(itr);
         }
         else if (itr->leftduration > time)
@@ -27517,9 +27521,20 @@ void Player::SetViewpoint(WorldObject* target, bool apply)
     {
         TC_LOG_DEBUG("maps", "Player::CreateViewpoint: Player %s create seer %u (TypeId: %u).", GetName().c_str(), target->GetEntry(), target->GetTypeId());
 
-        // Clear existing farsight object before setting a new one
+        // A new viewpoint can replace a summon before its own removal callback.
         if (ObjectGuid oldFarsight = GetGuidValue(PLAYER_FIELD_FARSIGHT_OBJECT))
+        {
+            if (oldFarsight == target->GetGUID())
+            {
+                SetSeer(target);
+                return;
+            }
+
+            if (Unit* previous = Object::ToUnit(GetViewpoint()); previous && previous->HasSharedVision())
+                previous->RemovePlayerFromVision(this);
+
             SetGuidValue(PLAYER_FIELD_FARSIGHT_OBJECT, ObjectGuid());
+        }
 
         if (!AddGuidValue(PLAYER_FIELD_FARSIGHT_OBJECT, target->GetGUID()))
         {

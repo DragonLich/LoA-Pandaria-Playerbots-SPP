@@ -15,62 +15,66 @@
 * with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
-#include "GameObject.h"
-#include "ScriptedCreature.h"
-#include "ScriptedGossip.h"
-#include "AreaTrigger.h"
-#include "LFGMgr.h"
-#include "Player.h"
 #include "CinematicMgr.h"
+#include "Player.h"
+#include "ScriptMgr.h"
+#include "SpellAuraEffects.h"
+#include "SpellScript.h"
+#include "WorldSession.h"
 
-#include <map>
-
-namespace
+// The Eye of the Storm (28805 / 28826), adapted from quietpatcher's Waters of Farseeing.
+namespace WatersOfFarseeing
 {
-    enum FarseeingConstants : uint32
+    enum
     {
+        QUEST_EYE_OF_THE_STORM_H  = 28805,
+        QUEST_EYE_OF_THE_STORM_A  = 28826,
         SPELL_WATERS_OF_FARSEEING = 94687,
-        QUEST_EYE_OF_STORM_HORDE = 28805,
-        QUEST_EYE_OF_STORM_ALLIANCE = 28826,
-        NPC_FARSEEING_CREDIT = 50054,
-        MAP_MAELSTROM = 730,
-        CINEMATIC_MAELSTROM = 173
+        NPC_VISION_KILL_CREDIT    = 50054,
+        CINEMATIC_MAELSTROM_FLYBY = 173,
+        MAP_MAELSTROM             = 730
     };
 
-    struct FarseeingState
+    // The camera path is on map 730. Use the landing point of teleport spell 94689.
+    WorldLocation const VisionLoc(MAP_MAELSTROM, 529.838f, 842.595f, 36.1126f, 1.5708f);
+    WorldLocation const WatersHorde(1, 2041.6f, -4384.2f, 99.2f, 0.79f);
+    WorldLocation const WatersAlliance(0, -8216.3f, 427.7f, 118.2f, 0.12f);
+
+    bool HasQuest(Player const* player)
     {
-        enum Stage : uint8 { Teleporting, WaitingToStart, Playing, Returning } stage = Teleporting;
-        uint32 returnMap = 0;
-        float x = 0.0f, y = 0.0f, z = 0.0f, o = 0.0f;
-        uint32 elapsedMs = 0;
-        bool cameraObserved = false;
-    };
+        return player->IsActiveQuest(QUEST_EYE_OF_THE_STORM_H) || player->IsActiveQuest(QUEST_EYE_OF_THE_STORM_A);
+    }
 
-    // This is deliberately a prototype, not persistent storage.
-    std::map<ObjectGuid, FarseeingState> farseeingStates;
-
-    void ReturnFromFarseeing(Player* player, FarseeingState& state)
+    void BeginVision(Player* player, WorldLocation const& back)
     {
-        if (CinematicMgr* cinematic = player->GetCinematicMgr())
-            cinematic->EndCinematic();
-
         player->RemoveAurasDueToSpell(SPELL_WATERS_OF_FARSEEING);
-        state.stage = FarseeingState::Returning;
-        state.elapsedMs = 0;
+        if (player->GetMapId() != MAP_MAELSTROM)
+            return;
 
-        if (!player->TeleportTo(state.returnMap, state.x, state.y, state.z, state.o))
+        player->SendCinematicStart(CINEMATIC_MAELSTROM_FLYBY);
+
+        // A normal finish and a skip both end the cinematic. Bound the wait for a missing client reply.
+        uint64 const deadline = player->m_Events.CalculateTime(3 * MINUTE * IN_MILLISECONDS);
+        player->m_Events.Repeated(IN_MILLISECONDS, IN_MILLISECONDS, [player, back, deadline]()
         {
-            // Keep the state so OnUpdate can retry, rather than losing the saved position.
-            state.stage = FarseeingState::Playing;
-            state.elapsedMs = 180000;
-        }
+            if (player->GetMapId() != MAP_MAELSTROM || player->IsBeingTeleported())
+                return true;
+
+            CinematicMgr* cinematic = player->GetCinematicMgr();
+            if (cinematic->HasActiveCinematic() && player->m_Events.CalculateTime(0) < deadline)
+                return false;
+
+            cinematic->EndCinematic();
+            player->TeleportTo(back);
+            return true;
+        });
     }
 }
 
 class spell_waters_of_farseeing_94687 : public SpellScriptLoader
 {
 public:
-    spell_waters_of_farseeing_94687() : SpellScriptLoader("spell_waters_of_farseeing_94687") {}
+    spell_waters_of_farseeing_94687() : SpellScriptLoader("spell_waters_of_farseeing_94687") { }
 
     class spell_waters_of_farseeing_94687_AuraScript : public AuraScript
     {
@@ -78,40 +82,41 @@ public:
 
         void OnApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
         {
+            using namespace WatersOfFarseeing;
+
             Unit* caster = GetCaster();
             Player* player = caster ? caster->ToPlayer() : nullptr;
             if (!player)
                 return;
 
-            if (player->GetQuestStatus(QUEST_EYE_OF_STORM_HORDE) != QUEST_STATUS_INCOMPLETE &&
-                player->GetQuestStatus(QUEST_EYE_OF_STORM_ALLIANCE) != QUEST_STATUS_INCOMPLETE)
-                return;
+            // Keep the original credit timing, including for bots without a cinematic client.
+            if (player->GetQuestStatus(QUEST_EYE_OF_THE_STORM_H) == QUEST_STATUS_INCOMPLETE ||
+                player->GetQuestStatus(QUEST_EYE_OF_THE_STORM_A) == QUEST_STATUS_INCOMPLETE)
+                player->KilledMonsterCredit(NPC_VISION_KILL_CREDIT);
 
-            // Avoid simultaneous or duplicate teleports from repeated bowl clicks.
-            if (farseeingStates.find(player->GetGUID()) != farseeingStates.end())
-                return;
+            // Allow the two-second blackout, then move the player to the camera's map.
+            WorldLocation const back(*player);
+            player->m_Events.Schedule(2 * IN_MILLISECONDS, [player, back]()
+            {
+                if (!player->HasAura(SPELL_WATERS_OF_FARSEEING))
+                    return;
 
-            FarseeingState state;
-            state.returnMap = player->GetMapId();
-            state.x = player->GetPositionX();
-            state.y = player->GetPositionY();
-            state.z = player->GetPositionZ();
-            state.o = player->GetOrientation();
+                if (player->GetSession()->IsBot() || !player->IsAlive() || player->IsBeingTeleported() ||
+                    (back.GetMapId() != 0 && back.GetMapId() != 1) || player->GetMapId() != back.GetMapId() ||
+                    !HasQuest(player) || !player->TeleportTo(VisionLoc))
+                {
+                    player->RemoveAurasDueToSpell(SPELL_WATERS_OF_FARSEEING);
+                    return;
+                }
 
-            farseeingStates.emplace(player->GetGUID(), state);
-
-            // Retain existing quest behavior. Credit is not tied to camera completion yet.
-            player->KilledMonsterCredit(NPC_FARSEEING_CREDIT);
-
-            if (!player->TeleportTo(MAP_MAELSTROM, 851.307f, 1067.76f, -10.0183f, 4.50656f))
-                farseeingStates.erase(player->GetGUID());
+                // Player events resume after the client acknowledges the map transfer.
+                player->m_Events.Schedule(1500, [player, back]() { BeginVision(player, back); });
+            });
         }
 
         void Register()
         {
-            OnEffectApply += AuraEffectApplyFn(
-                spell_waters_of_farseeing_94687_AuraScript::OnApply,
-                EFFECT_0, SPELL_AURA_SCREEN_EFFECT, AURA_EFFECT_HANDLE_REAL);
+            OnEffectApply += AuraEffectApplyFn(spell_waters_of_farseeing_94687_AuraScript::OnApply, EFFECT_0, SPELL_AURA_SCREEN_EFFECT, AURA_EFFECT_HANDLE_REAL);
         }
     };
 
@@ -124,108 +129,18 @@ public:
 class player_waters_of_farseeing : public PlayerScript
 {
 public:
-    player_waters_of_farseeing() : PlayerScript("player_waters_of_farseeing") {}
+    player_waters_of_farseeing() : PlayerScript("player_waters_of_farseeing") { }
 
-    void OnMapChanged(Player* player) override
+    void OnLogin(Player* player) override
     {
-        auto itr = farseeingStates.find(player->GetGUID());
-        if (itr == farseeingStates.end())
-            return;
+        using namespace WatersOfFarseeing;
 
-        FarseeingState& state = itr->second;
-        if (state.stage == FarseeingState::Teleporting)
+        // A disconnect discards the scheduled return. Leave other Maelstrom visitors alone.
+        if (player->GetMapId() == MAP_MAELSTROM && HasQuest(player) && player->GetExactDist(&VisionLoc) < 15.0f)
         {
-            if (player->GetMapId() == MAP_MAELSTROM)
-            {
-                state.stage = FarseeingState::WaitingToStart;
-                state.elapsedMs = 0;
-            }
-            else
-                farseeingStates.erase(itr);
-        }
-        else if (state.stage == FarseeingState::Returning && player->GetMapId() == state.returnMap)
-            farseeingStates.erase(itr);
-    }
-
-    void OnUpdate(Player* player, uint32 diff) override
-    {
-        auto itr = farseeingStates.find(player->GetGUID());
-        if (itr == farseeingStates.end())
-            return;
-
-        FarseeingState& state = itr->second;
-        state.elapsedMs += diff;
-
-        if (state.stage == FarseeingState::Teleporting)
-        {
-            // Recover if transfer never completes.
-            if (state.elapsedMs > 15000)
-                farseeingStates.erase(itr);
-            return;
-        }
-
-        if (state.stage == FarseeingState::WaitingToStart)
-        {
-            if (player->GetMapId() != MAP_MAELSTROM)
-            {
-                farseeingStates.erase(itr);
-                return;
-            }
-
-            if (state.elapsedMs < 1000)
-                return;
-
-            // Blackout effect from 94687 otherwise obscures the cinematic.
             player->RemoveAurasDueToSpell(SPELL_WATERS_OF_FARSEEING);
-            state.stage = FarseeingState::Playing;
-            state.elapsedMs = 0;
-            player->SendCinematicStart(CINEMATIC_MAELSTROM);
-            return;
+            player->TeleportTo(player->GetTeam() == HORDE ? WatersHorde : WatersAlliance);
         }
-
-        if (state.stage == FarseeingState::Playing)
-        {
-            if (player->GetMapId() != MAP_MAELSTROM)
-            {
-                farseeingStates.erase(itr);
-                return;
-            }
-
-            bool active = player->GetCinematicMgr() && player->GetCinematicMgr()->IsOnCinematic();
-            if (active)
-                state.cameraObserved = true;
-
-            // The client has ended/skipped the camera, or the camera never started.
-            if ((state.cameraObserved && !active && state.elapsedMs > 1500) ||
-                (!state.cameraObserved && state.elapsedMs > 10000) ||
-                state.elapsedMs > 180000)
-                ReturnFromFarseeing(player, state);
-            return;
-        }
-
-        if (state.stage == FarseeingState::Returning && state.elapsedMs > 15000)
-        {
-            // Cross-map return stalled; retry.
-            ReturnFromFarseeing(player, state);
-        }
-    }
-
-    void OnLogout(Player* player) override
-    {
-        auto itr = farseeingStates.find(player->GetGUID());
-        if (itr == farseeingStates.end())
-            return;
-
-        FarseeingState state = itr->second;
-        if (player->GetMapId() == MAP_MAELSTROM)
-        {
-            if (CinematicMgr* cinematic = player->GetCinematicMgr())
-                cinematic->EndCinematic();
-            player->RemoveAurasDueToSpell(SPELL_WATERS_OF_FARSEEING);
-            // Best-effort only: teleport during logout needs validation on this core.
-            player->TeleportTo(state.returnMap, state.x, state.y, state.z, state.o);
-        }
-        farseeingStates.erase(itr);
     }
 };
 
