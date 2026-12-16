@@ -475,7 +475,7 @@ class boss_yorsahj_the_unsleeping: public CreatureScript
                             events.ScheduleEvent(EVENT_SEARING_BLOOD, (bShuma ? 3500 : 6000));
                             break;
                         case EVENT_DIGESTIVE_ACID:
-                            DoCast(me, SPELL_DIGESTIVE_ACID);
+                            CastDigestiveAcid();
                             events.ScheduleEvent(EVENT_DIGESTIVE_ACID, (bShuma ? 3500 : 8300));
                             break;
                         case EVENT_CORRUPTED_MINIONS:
@@ -510,6 +510,30 @@ class boss_yorsahj_the_unsleeping: public CreatureScript
             uint32 _spellId;
             bool bContinue;
             bool bShuma;
+
+            void CastDigestiveAcid()
+            {
+                Map const* map = me->GetMap();
+                if (GetDifficulty() != RAID_DIFFICULTY_10MAN_HEROIC || map->GetPlayersCountExceptGMs() != 1)
+                {
+                    DoCast(me, SPELL_DIGESTIVE_ACID);
+                    return;
+                }
+
+                // In solo mode the only player can also be the boss's tank.
+                for (auto const& reference : map->GetPlayers())
+                {
+                    Player* player = reference.GetSource();
+                    if (!player || !player->IsAlive() || player->IsGameMaster())
+                        continue;
+
+                    Creature* maw = me->FindNearestCreature(NPC_MAW_OF_SHUMA, 200.0f);
+                    if (!maw)
+                        maw = me;
+                    maw->CastSpell(player, SPELL_DIGESTIVE_ACID_DMG, true);
+                    return;
+                }
+            }
 
             // Returns spell for animation
             void SelectRandomGlobules(uint32 &spellId, std::list<uint32> &entryList)
