@@ -16,7 +16,9 @@
 */
 
 #include "ScriptPCH.h"
+#include "Spell.h"
 #include "dragon_soul.h"
+#include <algorithm>
 
 enum ScriptedTexts
 {
@@ -98,7 +100,39 @@ enum MiscData
     DATA_GUID_2         = 2,
     DATA_KOHCROM_DONE   = 3,
     DATA_ALLOW_ACHIEV   = 4,
+    DATA_SOLO_MORCHOK   = 5,
 };
+
+// SpellEffect.dbc stores the solo percentages in inactive effect slots.
+constexpr SpellEffIndex SoloStompPct = EFFECT_3;
+constexpr SpellEffIndex SoloCrystalNearPct = EFFECT_3;
+constexpr SpellEffIndex SoloCrystalMediumPct = EFFECT_4;
+constexpr SpellEffIndex SoloCrystalFarPct = EFFECT_5;
+constexpr SpellEffIndex SoloBloodNormalPct = EFFECT_3;
+constexpr SpellEffIndex SoloBloodHeroicPct = EFFECT_4;
+
+static bool IsSoloMorchokCaster(Unit* caster)
+{
+    if (Creature* creature = caster ? caster->ToCreature() : nullptr)
+        return creature->IsAIEnabled && creature->AI()->GetData(DATA_SOLO_MORCHOK);
+
+    return false;
+}
+
+static int32 ScaleSoloMorchokDamage(Spell const* spell, Unit const* target, int32 damage, SpellEffIndex tuningIndex)
+{
+    SpellEffectInfo const& tuning = spell->GetSpellInfo()->Effects[tuningIndex];
+    if (tuning.IsEffect() || tuning.BasePoints <= 0)
+        return damage;
+
+    uint32 baseDamage = target->CountPctFromMaxHealth(tuning.BasePoints);
+    // Keep damage-taken modifiers that the core applied before the OnHit hook.
+    if (Spell::TargetInfo const* info = spell->GetTargetInfo(target->GetGUID()))
+        if (info->unmitigatedDamage > 0)
+            return int32(int64(baseDamage) * damage / info->unmitigatedDamage);
+
+    return int32(baseDamage);
+}
 
 class boss_morchok: public CreatureScript
 {
@@ -144,6 +178,10 @@ class boss_morchok: public CreatureScript
                 bFirstStomp = false;
                 bFirstCrystal = false;
                 pKohcrom = NULL;
+                _soloEncounter = false;
+                _soloBloodPhase = false;
+                _soloSharedHealth = 0;
+                _soloKohcromStomp = false;
                 
                 me->GetMap()->SetWorldState(WORLDSTATE_DONT_STAND_SO_CLOSE_TO_ME, 1);
                 me->SetObjectScale(1.0f);
@@ -153,12 +191,28 @@ class boss_morchok: public CreatureScript
             {
                 Talk(SAY_AGGRO);
 
-                events.ScheduleEvent(EVENT_STOMP, urand(12000, 14000));
-                events.ScheduleEvent(EVENT_EARTHEN_VORTEX, urand(56000, 60000));
-                events.ScheduleEvent(EVENT_RESONATING_CRYSTAL, urand(19000, 20000));
-                events.ScheduleEvent(EVENT_BERSERK, 7 * MINUTE * IN_MILLISECONDS);
-                if (!IsHeroic())
-                    events.ScheduleEvent(EVENT_CRUSH_ARMOR, urand(6000, 12000));
+                Difficulty const difficulty = GetDifficulty();
+                _soloEncounter = (difficulty == RAID_DIFFICULTY_10MAN_NORMAL || difficulty == RAID_DIFFICULTY_10MAN_HEROIC) &&
+                    me->GetMap()->GetPlayersCountExceptGMs() <= 1;
+
+                if (_soloEncounter)
+                {
+                    events.ScheduleEvent(EVENT_EARTHEN_VORTEX, IsHeroic() ? 52000 : 28000);
+                    if (IsHeroic())
+                    {
+                        events.ScheduleEvent(EVENT_STOMP, 9000);
+                        events.ScheduleEvent(EVENT_BERSERK, 7 * MINUTE * IN_MILLISECONDS);
+                    }
+                }
+                else
+                {
+                    events.ScheduleEvent(EVENT_STOMP, urand(12000, 14000));
+                    events.ScheduleEvent(EVENT_EARTHEN_VORTEX, urand(56000, 60000));
+                    events.ScheduleEvent(EVENT_RESONATING_CRYSTAL, urand(19000, 20000));
+                    events.ScheduleEvent(EVENT_BERSERK, 7 * MINUTE * IN_MILLISECONDS);
+                    if (!IsHeroic())
+                        events.ScheduleEvent(EVENT_CRUSH_ARMOR, urand(6000, 12000));
+                }
 
                 _stompguid1 = ObjectGuid::Empty;
                 _stompguid2 = ObjectGuid::Empty;
@@ -208,6 +262,22 @@ class boss_morchok: public CreatureScript
 
             void JustSummoned(Creature* summon) override
             {
+                if (_soloEncounter && summon->GetEntry() == NPC_KOHCROM)
+                {
+                    summons.Summon(summon);
+                    pKohcrom = summon;
+                    summon->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE |
+                        UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_PACIFIED | UNIT_FLAG_DISABLE_MOVE);
+                    summon->setRegeneratingHealth(false);
+                    _soloSharedHealth = me->GetHealth();
+                    _soloKohcromStomp = true;
+                    summon->SetMaxHealth(me->GetMaxHealth());
+                    summon->SetHealth(_soloSharedHealth);
+                    summon->HandleStatModifier(UNIT_MOD_DAMAGE_MAINHAND, TOTAL_PCT, -50.0f, true);
+                    summon->HandleStatModifier(UNIT_MOD_DAMAGE_OFFHAND, TOTAL_PCT, -50.0f, true);
+                    return;
+                }
+
                 BossAI::JustSummoned(summon);
                 if (summon->GetEntry() == NPC_KOHCROM)
                 {
@@ -216,6 +286,48 @@ class boss_morchok: public CreatureScript
                     summon->SetHealth(me->GetHealth());
                 }
             }
+
+            void SummonedCreatureDies(Creature* summon, Unit* killer) override
+            {
+                if (_soloEncounter && summon == pKohcrom && killer && me->IsAlive() && me->GetHealth())
+                    killer->Kill(me, false);
+            }
+
+            void SummonedCreatureDespawn(Creature* summon) override
+            {
+                if (summon == pKohcrom)
+                    pKohcrom = nullptr;
+
+                BossAI::SummonedCreatureDespawn(summon);
+            }
+
+            void SyncSoloHealth()
+            {
+                if (!_soloEncounter || !pKohcrom || !me->GetHealth() || !pKohcrom->GetHealth())
+                    return;
+
+                uint32 const morchokHealth = me->GetHealth();
+                uint32 const kohcromHealth = pKohcrom->GetHealth();
+                if (morchokHealth == _soloSharedHealth && kohcromHealth == _soloSharedHealth)
+                    return;
+
+                // Use the health actually changed by the core since the last sync.
+                int64 const health = int64(morchokHealth) + kohcromHealth - _soloSharedHealth;
+                _soloSharedHealth = uint32(std::clamp<int64>(health, 1, me->GetMaxHealth()));
+                me->SetHealth(_soloSharedHealth);
+                pKohcrom->SetHealth(_soloSharedHealth);
+            }
+
+            void DamageTaken(Unit* /*attacker*/, uint32& /*damage*/) override
+            {
+                SyncSoloHealth();
+            }
+
+            void HealReceived(Unit* /*healer*/, uint32& /*heal*/) override
+            {
+                SyncSoloHealth();
+            }
+
             void KilledUnit(Unit* victim) override
             {
                 if (victim && victim->GetTypeId() == TYPEID_PLAYER)
@@ -226,6 +338,8 @@ class boss_morchok: public CreatureScript
             {
                 if (type == DATA_KOHCROM_DONE)
                     return uint32(bKohcrom);
+                if (type == DATA_SOLO_MORCHOK)
+                    return _soloEncounter;
 
                 return 0;
             }
@@ -238,6 +352,8 @@ class boss_morchok: public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
+                SyncSoloHealth();
+
                 if (!UpdateVictim())
                     return;
 
@@ -247,7 +363,7 @@ class boss_morchok: public CreatureScript
                     return;
                 }
 
-                if (IsHeroic() && pKohcrom && pKohcrom->GetPositionX() > -1915)
+                if (!_soloEncounter && IsHeroic() && pKohcrom && pKohcrom->GetPositionX() > -1915)
                 {
                     EnterEvadeMode();
                     return;
@@ -255,12 +371,20 @@ class boss_morchok: public CreatureScript
 
                 events.Update(diff);
 
-                if (me->HasUnitState(UNIT_STATE_CASTING))
+                if (me->HasUnitState(UNIT_STATE_CASTING) && !(_soloBloodPhase && me->HasAura(SPELL_BLACK_BLOOD_OF_THE_EARTH)))
                     return;
 
-                if (IsHeroic() && me->HealthBelowPct(90) && !bKohcrom)
+                if (IsHeroic() && me->HealthBelowPct(_soloEncounter ? 55 : 90) && !bKohcrom && !_soloBloodPhase)
                 {
                     bKohcrom = true;
+
+                    if (_soloEncounter)
+                    {
+                        Talk(SAY_KOHCROM);
+                        me->SummonCreature(NPC_KOHCROM, me->GetFirstCollisionPosition(5.0f, float(M_PI / 2)));
+                        return;
+                    }
+
                     me->SetReactState(REACT_PASSIVE);
                     me->AttackStop();
 
@@ -277,14 +401,14 @@ class boss_morchok: public CreatureScript
                     return;
                 }
 
-                if (me->HealthBelowPct(20) && !bEnrage)
+                if ((!_soloEncounter || IsHeroic()) && !_soloBloodPhase && me->HealthBelowPct(20) && !bEnrage)
                 {
                     bEnrage = true;
                     DoCast(me, SPELL_FURIOUS);
                     return;
                 }
 
-                if (IsHeroic() && pKohcrom)
+                if (!_soloEncounter && IsHeroic() && pKohcrom)
                 {
                     if (me->HealthBelowPct(30) && me->GetFloatValue(OBJECT_FIELD_SCALE) > 0.2f)
                     {
@@ -343,7 +467,7 @@ class boss_morchok: public CreatureScript
 
                             break;
                         case EVENT_BERSERK:
-                            DoCast(me, SPELL_BERSERK);
+                            DoCast(me, SPELL_BERSERK, _soloEncounter);
                             break;
                         case EVENT_CRUSH_ARMOR:
                             DoCastVictim(SPELL_CRUSH_ARMOR);
@@ -355,6 +479,18 @@ class boss_morchok: public CreatureScript
                             _stompguid2 = ObjectGuid::Empty;
 
                             int32 tim = int32(events.GetNextEventTime(EVENT_EARTHEN_VORTEX)) - int32(events.GetTimer());
+                            if (_soloEncounter)
+                            {
+                                if (tim > 4000)
+                                {
+                                    Creature* caster = pKohcrom && _soloKohcromStomp ? pKohcrom : me;
+                                    caster->CastSpell(caster, SPELL_STOMP, false);
+                                    _soloKohcromStomp = !_soloKohcromStomp;
+                                    events.ScheduleEvent(EVENT_RESONATING_CRYSTAL, 6000);
+                                }
+                                break;
+                            }
+
                             if (tim <= 7000)
                                 break;
 
@@ -368,6 +504,29 @@ class boss_morchok: public CreatureScript
                         case EVENT_RESONATING_CRYSTAL:
                         {
                             int32 tim = int32(events.GetNextEventTime(EVENT_EARTHEN_VORTEX)) - int32(events.GetTimer());
+                            if (_soloEncounter)
+                            {
+                                if (tim <= 12000)
+                                    break;
+
+                                events.ScheduleEvent(EVENT_STOMP, 15000);
+
+                                Unit* target = me->GetVictim();
+                                if (!target)
+                                    break;
+
+                                Talk(ANN_CRYSTAL);
+                                Talk(SAY_CRYSTAL);
+
+                                if (Player* player = target->GetCharmerOrOwnerPlayerOrPlayerItself())
+                                    target = player;
+
+                                Position pos = target->GetFirstCollisionPosition(20.0f, float(M_PI));
+                                Creature* caster = pKohcrom ? pKohcrom : me;
+                                caster->CastSpell(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), SPELL_RESONATING_CRYSTAL, true);
+                                break;
+                            }
+
                             if (tim <= 17000)
                                 break;
 
@@ -390,25 +549,55 @@ class boss_morchok: public CreatureScript
                             events.CancelEvent(EVENT_STOMP);
                             events.CancelEvent(EVENT_CRUSH_ARMOR);
 
-                            DoCastAOE(SPELL_EARTHEN_VORTEX, true);
+                            _soloBloodPhase = _soloEncounter;
+                            if (!_soloEncounter)
+                                DoCastAOE(SPELL_EARTHEN_VORTEX, true);
                             DoCast(me, SPELL_EARTHS_VENGEANCE);
 
-                            if (bKohcrom && pKohcrom)
-                                pKohcrom->AI()->DoAction(ACTION_KOHCROM_EARTHEN_VORTEX);
+                            if (pKohcrom)
+                            {
+                                if (_soloEncounter)
+                                {
+                                    pKohcrom->SetReactState(REACT_PASSIVE);
+                                    pKohcrom->AttackStop();
+                                    pKohcrom->GetMotionMaster()->Clear(MOTION_SLOT_ACTIVE);
+                                    pKohcrom->GetMotionMaster()->MoveIdle();
+                                }
+                                else if (bKohcrom)
+                                    pKohcrom->AI()->DoAction(ACTION_KOHCROM_EARTHEN_VORTEX);
+                            }
 
                             events.ScheduleEvent(EVENT_BLACK_BLOOD, 5000);
-                            events.ScheduleEvent(EVENT_EARTHEN_VORTEX, urand(94000, 97000));
+                            if (!_soloEncounter)
+                                events.ScheduleEvent(EVENT_EARTHEN_VORTEX, urand(94000, 97000));
                             break;
                         case EVENT_BLACK_BLOOD:
                             Talk(SAY_GROUND2);
-                            DoCast(me, SPELL_BLACK_BLOOD_OF_THE_EARTH);
-                            events.ScheduleEvent(EVENT_CONTINUE_1, 18000);
+                            DoCast(me, SPELL_BLACK_BLOOD_OF_THE_EARTH, _soloEncounter);
+                            events.ScheduleEvent(EVENT_CONTINUE_1, _soloEncounter && !IsHeroic() ? 9000 : 18000);
                             break;
                         case EVENT_CONTINUE:
                             me->SetReactState(REACT_AGGRESSIVE);
                             AttackStart(me->GetVictim());
                             break;
                         case EVENT_CONTINUE_1:
+                            if (_soloEncounter)
+                            {
+                                me->InterruptNonMeleeSpells(false, SPELL_BLACK_BLOOD_OF_THE_EARTH);
+                                me->RemoveAurasDueToSpell(SPELL_BLACK_BLOOD_OF_THE_EARTH);
+                                _soloBloodPhase = false;
+                                me->SetReactState(REACT_AGGRESSIVE);
+                                if (pKohcrom)
+                                    pKohcrom->SetReactState(REACT_AGGRESSIVE);
+
+                                if (IsHeroic())
+                                {
+                                    events.ScheduleEvent(EVENT_STOMP, 9000);
+                                    events.ScheduleEvent(EVENT_EARTHEN_VORTEX, 52000);
+                                }
+                                break;
+                            }
+
                             me->SetReactState(REACT_AGGRESSIVE);
                             AttackStart(me->GetVictim());
                             bFirstCrystal = true;
@@ -433,6 +622,10 @@ class boss_morchok: public CreatureScript
             bool bKohcrom;
             bool bFirstStomp;
             bool bFirstCrystal;
+            bool _soloEncounter = false;
+            bool _soloBloodPhase = false;
+            bool _soloKohcromStomp = false;
+            uint32 _soloSharedHealth = 0;
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -495,8 +688,20 @@ class npc_morchok_kohcrom: public CreatureScript
                 return ObjectGuid::Empty;
             }
 
-            void IsSummonedBy(Unit* /*summoner*/) override
+            uint32 GetData(uint32 type) const override
             {
+                return type == DATA_SOLO_MORCHOK && _soloEncounter;
+            }
+
+            void IsSummonedBy(Unit* summoner) override
+            {
+                _soloEncounter = IsSoloMorchokCaster(summoner);
+                if (_soloEncounter)
+                {
+                    me->SetReactState(REACT_AGGRESSIVE);
+                    return;
+                }
+
                 DoCast(me, SPELL_MORCHOK_JUMP, true);
                 events.ScheduleEvent(EVENT_CONTINUE, 5000);
             }
@@ -519,6 +724,13 @@ class npc_morchok_kohcrom: public CreatureScript
 
             void JustSummoned(Creature* summon) override
             {
+                if (_soloEncounter)
+                {
+                    if (auto* morchok = GetMorchokAI())
+                        morchok->JustSummoned(summon);
+                    return;
+                }
+
                 summons.Summon(summon);
                 if (me->IsInCombat())
                     DoZoneInCombat(summon);
@@ -526,11 +738,48 @@ class npc_morchok_kohcrom: public CreatureScript
 
             void SummonedCreatureDespawn(Creature* summon) override
             {
+                if (_soloEncounter)
+                {
+                    if (auto* morchok = GetMorchokAI())
+                        morchok->SummonedCreatureDespawn(summon);
+                    return;
+                }
+
                 summons.Despawn(summon);
+            }
+
+            void DamageTaken(Unit* /*attacker*/, uint32& /*damage*/) override
+            {
+                if (_soloEncounter)
+                    if (auto* morchok = GetMorchokAI())
+                        morchok->SyncSoloHealth();
+            }
+
+            void HealReceived(Unit* /*healer*/, uint32& /*heal*/) override
+            {
+                if (_soloEncounter)
+                    if (auto* morchok = GetMorchokAI())
+                        morchok->SyncSoloHealth();
             }
 
             void UpdateAI(uint32 diff) override
             {
+                if (_soloEncounter)
+                {
+                    if (!me->HasReactState(REACT_AGGRESSIVE))
+                        return;
+
+                    if (Creature* morchok = GetMorchok())
+                        if (Unit* target = morchok->GetVictim())
+                        {
+                            if (me->GetVictim() != target)
+                                AttackStart(target);
+
+                            DoMeleeAttackIfReady();
+                        }
+                    return;
+                }
+
                 if (!UpdateVictim())
                     return;
  
@@ -584,12 +833,30 @@ class npc_morchok_kohcrom: public CreatureScript
                 DoMeleeAttackIfReady();
             }
         private:
+            Creature* GetMorchok() const
+            {
+                if (TempSummon const* kohcrom = me->ToTempSummon())
+                    return kohcrom->GetSummonerCreatureBase();
+
+                return nullptr;
+            }
+
+            boss_morchok::boss_morchokAI* GetMorchokAI() const
+            {
+                if (Creature* morchok = GetMorchok())
+                    if (morchok->IsAIEnabled)
+                        return CAST_AI(boss_morchok::boss_morchokAI, morchok->AI());
+
+                return nullptr;
+            }
+
             EventMap events;
             SummonList summons;
             InstanceScript* instance;
             ObjectGuid _stompguid1;
             ObjectGuid _stompguid2;
             bool bEnrage;
+            bool _soloEncounter = false;
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -611,12 +878,19 @@ class npc_morchok_resonating_crystal : public CreatureScript
                 SetCombatMovement(false);
             }
 
-            EventMap events; 
+            EventMap events;
+            bool _soloEncounter = false;
 
             void Reset() override { }
 
-            void IsSummonedBy(Unit* /*summoner*/) override
+            uint32 GetData(uint32 type) const override
             {
+                return type == DATA_SOLO_MORCHOK && _soloEncounter;
+            }
+
+            void IsSummonedBy(Unit* summoner) override
+            {
+                _soloEncounter = IsSoloMorchokCaster(summoner);
                 events.ScheduleEvent(EVENT_EXPLODE, 10000);
             }
 
@@ -679,6 +953,24 @@ class spell_morchok_target_selected : public SpellScriptLoader
             {
                 if (!GetCaster() || !GetHitUnit())
                     return;
+
+                if (IsSoloMorchokCaster(GetCaster()))
+                {
+                    Unit* target = GetHitUnit();
+                    if (!target->ToPlayer())
+                        return;
+
+                    float distance = GetCaster()->GetDistance(target);
+                    uint32 aura = distance > 30.0f ? SPELL_DANGER : (distance > 15.0f ? SPELL_WARNING : SPELL_SAFE);
+                    if (!target->HasAura(aura))
+                    {
+                        target->RemoveAura(SPELL_DANGER);
+                        target->RemoveAura(SPELL_WARNING);
+                        target->RemoveAura(SPELL_SAFE);
+                        GetCaster()->CastSpell(target, aura, true);
+                    }
+                    return;
+                }
 
                 bool bFound = false;
                 for (std::vector<WorldObject*>::const_iterator itr = temp_targets.begin(); itr != temp_targets.end(); ++itr)
@@ -750,10 +1042,26 @@ class spell_morchok_resonating_crystal_dmg : public SpellScriptLoader
 
             void FilterTargets(std::list<WorldObject*>& targets)
             {
-                if (targets.empty())
+                if (IsSoloMorchokCaster(GetCaster()))
+                {
+                    targets.remove_if([](WorldObject* target) { return !target->ToPlayer(); });
                     return;
+                }
 
                 targets.remove_if(AurasCheck());
+            }
+
+            void ScaleSoloDamage()
+            {
+                if (!IsSoloMorchokCaster(GetCaster()) || GetHitDamage() <= 0)
+                    return;
+
+                if (Unit* target = GetHitUnit())
+                {
+                    float const distance = GetCaster()->GetDistance(target);
+                    SpellEffIndex const tuningIndex = distance > 30.0f ? SoloCrystalFarPct : (distance > 15.0f ? SoloCrystalMediumPct : SoloCrystalNearPct);
+                    SetHitDamage(ScaleSoloMorchokDamage(GetSpell(), target, GetHitDamage(), tuningIndex));
+                }
             }
 
             void Register() override
@@ -761,6 +1069,7 @@ class spell_morchok_resonating_crystal_dmg : public SpellScriptLoader
                 OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_morchok_resonating_crystal_dmg_SpellScript::FilterTargets, EFFECT_0, TARGET_UNIT_DEST_AREA_ENEMY);
                 OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_morchok_resonating_crystal_dmg_SpellScript::FilterTargets, EFFECT_1, TARGET_UNIT_DEST_AREA_ENEMY);
                 OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_morchok_resonating_crystal_dmg_SpellScript::FilterTargets, EFFECT_2, TARGET_UNIT_DEST_AREA_ENEMY);
+                OnHit += SpellHitFn(spell_morchok_resonating_crystal_dmg_SpellScript::ScaleSoloDamage);
             }
 
         private:
@@ -899,10 +1208,24 @@ class spell_morchok_black_blood_of_the_earth_dmg : public SpellScriptLoader
                         targets.remove_if(WallCheck(GetCaster(), (*itr)));
             }
 
+            void ScaleSoloDamage()
+            {
+                if (!IsSoloMorchokCaster(GetCaster()) || GetHitDamage() <= 0)
+                    return;
+
+                if (Unit* target = GetHitUnit())
+                {
+                    target->RemoveAura(GetSpellInfo()->Id, GetCaster()->GetGUID());
+                    SpellEffIndex const tuningIndex = GetCaster()->GetMap()->IsHeroic() ? SoloBloodHeroicPct : SoloBloodNormalPct;
+                    SetHitDamage(ScaleSoloMorchokDamage(GetSpell(), target, GetHitDamage(), tuningIndex));
+                }
+            }
+
             void Register() override
             {
                 OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_morchok_black_blood_of_the_earth_dmg_SpellScript::FilterTargets, EFFECT_0, TARGET_UNIT_DEST_AREA_ENEMY);
                 OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_morchok_black_blood_of_the_earth_dmg_SpellScript::FilterTargets, EFFECT_1, TARGET_UNIT_DEST_AREA_ENEMY);
+                OnHit += SpellHitFn(spell_morchok_black_blood_of_the_earth_dmg_SpellScript::ScaleSoloDamage);
             }
 
         private:
@@ -988,9 +1311,19 @@ class spell_morchok_stomp : public SpellScriptLoader
                 }
             }
 
+            void ScaleSoloDamage()
+            {
+                if (!IsSoloMorchokCaster(GetCaster()) || GetHitDamage() <= 0)
+                    return;
+
+                if (Unit* target = GetHitUnit())
+                    SetHitDamage(ScaleSoloMorchokDamage(GetSpell(), target, GetHitDamage(), SoloStompPct));
+            }
+
             void Register() override
             {
                 OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_morchok_stomp_SpellScript::FilterTargets, EFFECT_0, TARGET_UNIT_DEST_AREA_ENEMY);
+                OnHit += SpellHitFn(spell_morchok_stomp_SpellScript::ScaleSoloDamage);
             }
 
         private:

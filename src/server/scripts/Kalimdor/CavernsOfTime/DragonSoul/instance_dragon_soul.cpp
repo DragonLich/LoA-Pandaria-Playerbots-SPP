@@ -20,8 +20,64 @@
 #include "Group.h"
 #include "LFGMgr.h"
 #include "LFGQueue.h"
+#include "ObjectMgr.h"
+#include <array>
+#include <set>
 
 #define MAX_ENCOUNTER 8
+
+namespace
+{
+    enum WyrmrestOpening
+    {
+        NPC_LORD_AFRASASTRASZ      = 55476,
+        NPC_IMAGE_OF_TYRYGOSA      = 57684,
+        NPC_ANCIENT_WATER_LORD     = 57160,
+        NPC_EARTHEN_DESTROYER      = 57158,
+        NPC_EARTHEN_SOLDIER        = 57159,
+        NPC_TWILIGHT_SIEGE_CAPTAIN = 57280,
+        NPC_TWILIGHT_SIEGE_BREAKER = 57233,
+        NPC_TWILIGHT_SIEGE_BREAKER_2 = 57259,
+        NPC_WYRMREST_DEFENDER      = 57334,
+        NPC_WYRMREST_DEFENDER_2    = 57348,
+        NPC_WYRMREST_DEFENDER_DRAGONBLIGHT = 27629,
+
+        EVENT_POSITION_COMMANDER   = 1,
+        EVENT_SHOW_TYRYGOSA        = 2,
+        EVENT_TYRYGOSA_WARNING     = 3,
+        EVENT_COMMANDER_ADVANCE    = 4,
+        EVENT_COMMANDER_VICTORY    = 5,
+        EVENT_COMMANDER_READY      = 6,
+        EVENT_CLEAR_OPENING_TRASH  = 7,
+        GROUP_OPENING_DIALOGUE     = 1,
+
+        SAY_MORCHOK_THREAT         = 70,
+        SAY_COMMANDER_ATTACK       = 70,
+        SAY_COMMANDER_ADVANCE      = 71,
+        SAY_COMMANDER_VICTORY      = 72,
+        SAY_TYRYGOSA_BREACH        = 70,
+        SAY_TYRYGOSA_WARNING       = 71,
+        TEXT_COMMANDER_BRIEFING     = 56581,
+    };
+
+    constexpr std::array<uint32, 2> WyrmrestDefenderEntries = { NPC_WYRMREST_DEFENDER, NPC_WYRMREST_DEFENDER_2 };
+
+    bool IsWyrmrestOpeningTrash(uint32 entry)
+    {
+        switch (entry)
+        {
+            case NPC_ANCIENT_WATER_LORD:
+            case NPC_EARTHEN_DESTROYER:
+            case NPC_EARTHEN_SOLDIER:
+            case NPC_TWILIGHT_SIEGE_CAPTAIN:
+            case NPC_TWILIGHT_SIEGE_BREAKER:
+            case NPC_TWILIGHT_SIEGE_BREAKER_2:
+                return true;
+            default:
+                return false;
+        }
+    }
+}
 
 const uint32 twilightAssaultStalkerDbGuidsH[7][8] =
 {
@@ -107,6 +163,9 @@ class instance_dragon_soul : public InstanceMapScript
 
             void OnPlayerEnter(Player* player) override
             {
+                if (UsesWyrmrestOpening())
+                    _openingEvents.RescheduleEvent(EVENT_POSITION_COMMANDER, 200);
+
                 if (!uiTeamInInstance)
                     uiTeamInInstance = player->GetTeam();
                 if (isLfr && !lfrSectionFound)
@@ -176,8 +235,31 @@ class instance_dragon_soul : public InstanceMapScript
                     }
                 }
 
+                if (UsesWyrmrestOpening() && IsWyrmrestOpeningTrash(creature->GetEntry()))
+                {
+                    _openingTrashGuids.insert(creature->GetGUID());
+                    if (GetBossState(DATA_MORCHOK) == DONE && !_openingEvents.GetNextEventTime(EVENT_CLEAR_OPENING_TRASH))
+                        _openingEvents.ScheduleEvent(EVENT_CLEAR_OPENING_TRASH, 1);
+                }
+
                 switch (creature->GetEntry())
                 {
+                    case NPC_LORD_AFRASASTRASZ:
+                        if (!UsesWyrmrestOpening())
+                            break;
+
+                        if (Creature* previous = instance->GetCreature(_commanderGuid))
+                        {
+                            if (creature->IsSummon() || !previous->IsSummon())
+                                break;
+                            previous->DespawnOrUnsummon();
+                        }
+
+                        _commanderGuid = creature->GetGUID();
+                        creature->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_QUESTGIVER);
+                        creature->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
+                        creature->SetVisible(true);
+                        break;
                     case NPC_MORCHOK:
                         uiMorchokGUID = creature->GetGUID();
                         break;
@@ -356,8 +438,15 @@ class instance_dragon_soul : public InstanceMapScript
 
             void OnCreatureRemove(Creature* creature) override
             {
+                if (IsWyrmrestOpeningTrash(creature->GetEntry()))
+                    _openingTrashGuids.erase(creature->GetGUID());
+
                 switch (creature->GetEntry())
                 {
+                    case NPC_LORD_AFRASASTRASZ:
+                        if (_commanderGuid == creature->GetGUID())
+                            _commanderGuid = ObjectGuid::Empty;
+                        break;
                     case NPC_ULTRAXION:
                         uiUltraxionGUID = ObjectGuid::Empty;
                         break;
@@ -509,12 +598,63 @@ class instance_dragon_soul : public InstanceMapScript
 
             void OnUnitDeath(Unit* unit) override
             {
+                if (UsesWyrmrestOpening() && !_openingStarted && GetBossState(DATA_MORCHOK) == NOT_STARTED)
+                    if (Creature* trash = unit->ToCreature())
+                        if (trash->GetLootRecipient())
+                            TryStartWyrmrestOpening(trash);
+
                 if (Player* player = unit->ToPlayer())
                 {
                     if (IsEncounterInProgress() && (player->GetAreaId() == 5960 || player->GetAreaId() == 5893))
                     {
                         player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_BE_SPELL_TARGET, 94644, 0, 0, player);
                         player->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_BE_SPELL_TARGET2, 94655, 0, 0, player);
+                    }
+                }
+            }
+
+            void Update(uint32 diff) override
+            {
+                _openingEvents.Update(diff);
+                while (uint32 eventId = _openingEvents.ExecuteEvent())
+                {
+                    switch (eventId)
+                    {
+                        case EVENT_POSITION_COMMANDER:
+                            PositionWyrmrestCommander();
+                            _openingEvents.RescheduleEvent(EVENT_COMMANDER_READY, 250);
+                            break;
+                        case EVENT_COMMANDER_READY:
+                            PrepareWyrmrestCommander();
+                            break;
+                        case EVENT_CLEAR_OPENING_TRASH:
+                            ClearWyrmrestOpeningTrash();
+                            break;
+                        case EVENT_SHOW_TYRYGOSA:
+                        {
+                            Creature* image = instance->SummonCreature(NPC_IMAGE_OF_TYRYGOSA, _openingScene);
+                            if (!image)
+                                break;
+
+                            _tyrygosaGuid = image->GetGUID();
+                            image->SetReactState(REACT_PASSIVE);
+                            image->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+                            image->AI()->Talk(SAY_TYRYGOSA_BREACH);
+                            image->DespawnOrUnsummon(20000);
+                            break;
+                        }
+                        case EVENT_TYRYGOSA_WARNING:
+                            if (Creature* image = instance->GetCreature(_tyrygosaGuid))
+                                image->AI()->Talk(SAY_TYRYGOSA_WARNING);
+                            break;
+                        case EVENT_COMMANDER_ADVANCE:
+                            if (Creature* commander = instance->GetCreature(_commanderGuid))
+                                commander->AI()->Talk(SAY_COMMANDER_ADVANCE);
+                            break;
+                        case EVENT_COMMANDER_VICTORY:
+                            if (Creature* commander = instance->GetCreature(_commanderGuid))
+                                commander->AI()->Talk(SAY_COMMANDER_VICTORY);
+                            break;
                     }
                 }
             }
@@ -723,6 +863,24 @@ class instance_dragon_soul : public InstanceMapScript
             {
                 if (!InstanceScript::SetBossState(type, state))
                     return false;
+
+                if (UsesWyrmrestOpening() && type == DATA_MORCHOK && (state == IN_PROGRESS || state == DONE))
+                {
+                    _openingEvents.CancelEventGroup(GROUP_OPENING_DIALOGUE);
+                    if (Creature* image = instance->GetCreature(_tyrygosaGuid))
+                        image->DespawnOrUnsummon();
+
+                    if (state == DONE)
+                        _openingEvents.RescheduleEvent(EVENT_CLEAR_OPENING_TRASH, 1);
+
+                    if (state == DONE && !instance->GetPlayers().isEmpty())
+                    {
+                        if (Creature* commander = instance->GetCreature(_commanderGuid))
+                            commander->AI()->Talk(SAY_COMMANDER_ATTACK);
+                        _openingEvents.RescheduleEvent(EVENT_POSITION_COMMANDER, 3000);
+                        _openingEvents.RescheduleEvent(EVENT_COMMANDER_VICTORY, 4000);
+                    }
+                }
 
                 if (type == DATA_MORCHOK && state == DONE)
                     if (!dragonstaxiGUIDs.empty())
@@ -1091,6 +1249,150 @@ class instance_dragon_soul : public InstanceMapScript
             }
 
             private:
+                bool UsesWyrmrestOpening() const
+                {
+                    Difficulty const mode = instance->GetDifficulty();
+                    return mode == RAID_DIFFICULTY_10MAN_NORMAL || mode == RAID_DIFFICULTY_10MAN_HEROIC;
+                }
+
+                void PositionWyrmrestCommander()
+                {
+                    bool const siegeBroken = GetBossState(DATA_MORCHOK) == DONE;
+                    Position destination = portalsPos[0];
+                    std::optional<Position> entrance;
+                    if (AreaTriggerStruct const* trigger = sObjectMgr->GetMapEntranceTrigger(967))
+                        entrance.emplace(trigger->target_X, trigger->target_Y, trigger->target_Z, trigger->target_Orientation);
+
+                    if (!siegeBroken)
+                    {
+                        if (entrance)
+                            destination = *entrance;
+                        else if (!instance->GetPlayers().isEmpty())
+                            destination = instance->GetPlayers().begin()->GetSource()->GetPosition();
+                        else
+                            return;
+                    }
+
+                    instance->LoadGrid(destination.GetPositionX(), destination.GetPositionY());
+                    if (!_commanderGuid)
+                    {
+                        Position const& other = siegeBroken && entrance ? *entrance : portalsPos[0];
+                        instance->LoadGrid(other.GetPositionX(), other.GetPositionY());
+                    }
+
+                    if (Creature* commander = instance->GetCreature(_commanderGuid))
+                    {
+                        if (!commander->IsWithinDist2d(&destination, 30.0f))
+                        {
+                            commander->SetHomePosition(destination);
+                            commander->NearTeleportTo(destination.GetPositionX(), destination.GetPositionY(), destination.GetPositionZ(), destination.GetOrientation());
+                        }
+                        return;
+                    }
+
+                    if (Creature* commander = instance->SummonCreature(NPC_LORD_AFRASASTRASZ, destination))
+                    {
+                        commander->SetReactState(REACT_PASSIVE);
+                        commander->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC);
+                    }
+                }
+
+                void TryStartWyrmrestOpening(Creature* trash)
+                {
+                    if (!IsWyrmrestOpeningTrash(trash->GetEntry()))
+                        return;
+
+                    _openingStarted = true;
+                    _openingScene = trash->GetFirstCollisionPosition(4.0f, 0.0f);
+                    if (Creature* morchok = instance->GetCreature(uiMorchokGUID))
+                        morchok->AI()->Talk(SAY_MORCHOK_THREAT);
+
+                    _openingEvents.ScheduleEvent(EVENT_SHOW_TYRYGOSA, 6500, GROUP_OPENING_DIALOGUE);
+                    _openingEvents.ScheduleEvent(EVENT_TYRYGOSA_WARNING, 12500, GROUP_OPENING_DIALOGUE);
+                    _openingEvents.ScheduleEvent(EVENT_COMMANDER_ADVANCE, 19500, GROUP_OPENING_DIALOGUE);
+                }
+
+                void PrepareWyrmrestCommander()
+                {
+                    Creature* commander = instance->GetCreature(_commanderGuid);
+                    if (!commander)
+                        return;
+
+                    if (!_commanderGreeted && GetBossState(DATA_MORCHOK) == NOT_STARTED)
+                    {
+                        _commanderGreeted = true;
+                        commander->Yell(TEXT_COMMANDER_BRIEFING);
+                    }
+
+                    for (size_t i = 0; i < WyrmrestDefenderEntries.size(); ++i)
+                    {
+                        float const angle = i == 0 ? float(M_PI / 2) : -float(M_PI / 2);
+                        Position const position = commander->GetFirstCollisionPosition(4.0f, angle);
+                        if (Creature* defender = instance->GetCreature(_defenderGuids[i]))
+                        {
+                            if (!defender->IsWithinDist2d(&position, 2.0f))
+                            {
+                                defender->SetHomePosition(position);
+                                defender->NearTeleportTo(position.GetPositionX(), position.GetPositionY(), position.GetPositionZ(), position.GetOrientation());
+                            }
+                            continue;
+                        }
+
+                        uint32 entry = WyrmrestDefenderEntries[i];
+                        if (Creature* defender = commander->FindNearestCreature(entry, 12.0f))
+                            if (!defender->IsSummon())
+                                continue;
+
+                        CreatureTemplate const* defenderTemplate = sObjectMgr->GetCreatureTemplate(entry);
+                        if (!defenderTemplate || !defenderTemplate->GetFirstValidModel())
+                            entry = NPC_WYRMREST_DEFENDER_DRAGONBLIGHT;
+
+                        if (Creature* defender = instance->SummonCreature(entry, position))
+                        {
+                            _defenderGuids[i] = defender->GetGUID();
+                            defender->SetFaction(commander->GetFaction());
+                            defender->SetReactState(REACT_PASSIVE);
+                            defender->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC);
+                        }
+                    }
+                }
+
+                void ClearWyrmrestOpeningTrash()
+                {
+                    if (GetBossState(DATA_MORCHOK) != DONE)
+                        return;
+
+                    std::set<ObjectGuid> pending;
+                    pending.swap(_openingTrashGuids);
+                    for (ObjectGuid guid : pending)
+                    {
+                        Creature* trash = instance->GetCreature(guid);
+                        if (!trash)
+                            continue;
+
+                        if (trash->IsAlive())
+                        {
+                            trash->SetLootRecipient(nullptr);
+                            trash->setDeathState(JUST_DIED);
+                        }
+
+                        if (!trash->IsSummon())
+                        {
+                            trash->SetRespawnTime(7 * DAY);
+                            trash->SaveRespawnTime();
+                        }
+                    }
+                }
+
+                EventMap _openingEvents;
+                ObjectGuid _commanderGuid;
+                ObjectGuid _tyrygosaGuid;
+                std::array<ObjectGuid, WyrmrestDefenderEntries.size()> _defenderGuids{};
+                std::set<ObjectGuid> _openingTrashGuids;
+                Position _openingScene;
+                bool _openingStarted = false;
+                bool _commanderGreeted = false;
+
                 uint32 uiTeamInInstance;
 
                 ObjectGuid uiMorchokGUID;
