@@ -16,8 +16,17 @@
 */
 
 #include "ScriptPCH.h"
+#include "Chat.h"
+#include "CreatureTextMgr.h"
+#include "MiscPackets.h"
 #include "MoveSplineInit.h"
+#include "SpellAuras.h"
+#include "World.h"
+#include "WorldSession.h"
 #include "dragon_soul.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 
 enum ScriptedTexts
 {
@@ -49,6 +58,7 @@ enum Spells
     SPELL_ICE_LANCE_SUMMON          = 105297,
     SPELL_ICE_LANCE_MISSILE         = 105313,
     SPELL_ICE_LANCE_DMG             = 105316,
+    SPELL_SOLO_ICE_LANCE_DAMAGE     = 170003,
     SPELL_ICY_TOMB_AOE              = 104448,
     SPELL_ICY_TOMB_DUMMY            = 104449,
     SPELL_ICY_TOMB                  = 104451,
@@ -57,6 +67,7 @@ enum Spells
     SPELL_FROZEN_TEMPEST            = 105256,
     SPELL_ICICLE                    = 109315,
     SPELL_ICICLE_AURA               = 92201, // ?
+    SPELL_SOLO_ICICLE_DAMAGE        = 170002, // Flying Icicle
     SPELL_ICE_WAVE                  = 105265,
     SPELL_CRYSTALLINE_TETHER_1      = 105311,
     SPELL_CRYSTALLINE_OVERLOAD_1    = 105312,
@@ -104,6 +115,15 @@ enum Spells
     SPELL_FROST_CORRUPTION          = 109333,
     SPELL_FROZEN_GRASP              = 109305,
     SPELL_FROZEN_GRASP_GRIP         = 109307,
+};
+
+enum IntroSounds
+{
+    SOUND_ADDS_1 = 26223,
+    SOUND_ADDS_2 = 26224,
+    SOUND_ADDS_3 = 26225,
+    SOUND_ADDS_4 = 26226,
+    SOUND_INTRO  = 26251,
 };
 
 enum Adds
@@ -155,6 +175,10 @@ enum Events
     EVENT_BERSERK,
     EVENT_WATERY_ENTRENCHMENT,
     EVENT_END_SPECIAL_PHASE,
+    EVENT_SOLO_LIGHTNING_CHARGE,
+    EVENT_SOLO_ICE_LANCE_AIM,
+    EVENT_SOLO_ICE_PROJECTILE_LAUNCH,
+    EVENT_SOLO_ICE_PROJECTILE_COLLISION,
 
     // Stormborn Myrmidon
     EVENT_SPARK,
@@ -188,7 +212,32 @@ enum MiscData
     DATA_CRYSTAL_OVERLOADED = 10,
     DATA_PHASE              = 11,
     ACTION_CRYSTAL_DIED_ACH = 12,
+    DATA_SOLO_LIGHTNING     = 13,
+    ACTION_SOLO_OVERLOAD    = 14,
 };
+
+namespace
+{
+    constexpr uint32 SoloLightningChargeDuration = 15000;
+    constexpr uint32 SoloLightningCheckInterval = 250;
+    constexpr float SoloLightningTransferRange = 8.0f;
+    constexpr uint32 SoloIceProjectileCheckInterval = 50;
+    constexpr uint32 SoloIceLanceInterval = 12000;
+    constexpr float SoloIcicleArenaRadius = 50.0f;
+    constexpr float SoloIceProjectileHeight = 124.6f;
+    constexpr float SoloIceLanceOvershoot = 8.0f;
+
+    struct IceProjectile
+    {
+        uint32 DamageSpell;
+        uint32 Windup;
+        float Speed;
+        float HitRadius;
+    };
+
+    constexpr IceProjectile SoloIcicle = {SPELL_SOLO_ICICLE_DAMAGE, 2500, 20.0f, 3.0f};
+    constexpr IceProjectile SoloIceLance = {SPELL_SOLO_ICE_LANCE_DAMAGE, 1800, 32.0f, 2.5f};
+}
 
 const Position centerPos = {13587.4f, 13612.0f, 122.43f, 5.93f};
 const Position portalPos[3] =
@@ -392,6 +441,9 @@ class boss_hagara_the_stormbinder: public CreatureScript
 
             void Reset() override
             {
+                ClearSoloLightning();
+                ClearSoloIceProjectile();
+                _soloPlayerGuid = ObjectGuid::Empty;
                 _Reset();
 
                 DespawnCreatures(NPC_ICE_WAVE);
@@ -424,6 +476,15 @@ class boss_hagara_the_stormbinder: public CreatureScript
             void JustEngagedWith(Unit* /*who*/) override
             {
                 Talk(SAY_AGGRO);
+
+                Map const* map = me->GetMap();
+                if (GetDifficulty() == RAID_DIFFICULTY_10MAN_HEROIC && map->GetPlayersCountExceptGMs() == 1)
+                    for (auto const& reference : map->GetPlayers())
+                        if (Player* player = reference.GetSource(); player && !player->IsGameMaster())
+                        {
+                            _soloPlayerGuid = player->GetGUID();
+                            break;
+                        }
 
                 events.ScheduleEvent(EVENT_BERSERK, 8 * MINUTE * IN_MILLISECONDS);
                 if (urand(0, 1))
@@ -476,6 +537,8 @@ class boss_hagara_the_stormbinder: public CreatureScript
 
             void JustDied(Unit* /*killer*/) override
             {
+                ClearSoloLightning();
+                ClearSoloIceProjectile();
                 _JustDied();
 
                 Talk(SAY_DEATH);
@@ -488,6 +551,21 @@ class boss_hagara_the_stormbinder: public CreatureScript
             {
                 if (victim && victim->GetTypeId() == TYPEID_PLAYER)
                     Talk(SAY_KILL);
+            }
+
+            void JustSummoned(Creature* summon) override
+            {
+                if (summon->GetEntry() == WORLD_TRIGGER && _soloPlayerGuid)
+                {
+                    summons.Summon(summon);
+                    summon->SetFaction(me->GetFaction());
+                    summon->SetReactState(REACT_PASSIVE);
+                    summon->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+                    summon->SetDisplayId(CreatureModel::DefaultInvisibleModel.CreatureDisplayID);
+                    return;
+                }
+
+                BossAI::JustSummoned(summon);
             }
 
             void SummonedCreatureDies(Creature* summon, Unit* /*killer*/) override
@@ -539,7 +617,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
                     case 5:
                         if (summonCount == 1)
                         {
-                            Talk(SAY_INTRO);
+                            TalkBeforeReveal(SAY_INTRO, SOUND_INTRO);
                             summonCount = 0;
                             summons.DespawnEntry(NPC_HAGARA_TRASH_TWILIGHT_PORTAL);
                             events.ScheduleEvent(EVENT_SUMMON_ADDS_8, 3000);
@@ -555,6 +633,18 @@ class boss_hagara_the_stormbinder: public CreatureScript
                     return;
 
                 events.Update(diff);
+
+                // A projectile keeps moving while Hagara is casting another spell.
+                _soloIceProjectileEvents.Update(diff);
+                switch (_soloIceProjectileEvents.ExecuteEvent())
+                {
+                    case EVENT_SOLO_ICE_PROJECTILE_LAUNCH:
+                        LaunchSoloIceProjectile();
+                        break;
+                    case EVENT_SOLO_ICE_PROJECTILE_COLLISION:
+                        CheckSoloIceProjectileCollision();
+                        break;
+                }
 
                 if (me->HasUnitState(UNIT_STATE_CASTING) && !specialPhase)
                     return;
@@ -577,7 +667,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
                                 events.ScheduleEvent(EVENT_CHECK_PLAYERS, 1000);
                             break;
                         case EVENT_SUMMON_ADDS_1:
-                            Talk(SAY_ADDS_1);
+                            TalkBeforeReveal(SAY_ADDS_1, SOUND_ADDS_1);
                             events.ScheduleEvent(EVENT_SUMMON_ADDS_2, 7000);
                             break;
                         case EVENT_SUMMON_ADDS_2:
@@ -593,7 +683,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             me->SummonCreature(NPC_TWILIGHT_FROST_EVOKER, portalPos[1].GetPositionX(), portalPos[1].GetPositionY() - 4.0f, portalPos[1].GetPositionZ() + 1.0f, portalPos[1].GetOrientation(), TEMPSUMMON_CORPSE_TIMED_DESPAWN, 3000ms);
                             break;
                         case EVENT_SUMMON_ADDS_4:
-                            Talk(SAY_ADDS_2);
+                            TalkBeforeReveal(SAY_ADDS_2, SOUND_ADDS_2);
                             phase = 2;
                             summonCount = 12;
                             me->SummonCreature(NPC_HAGARA_TRASH_TWILIGHT_PORTAL, portalPos[0]);
@@ -607,7 +697,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
                                 me->SummonCreature(NPC_CORRUPTED_FRAGMENT, portalPos[2].GetPositionX()+ frand(-2.0f, 2.0f), portalPos[2].GetPositionY() + frand(-2.0f, 2.0f), portalPos[2].GetPositionZ() + 1.0f, portalPos[2].GetOrientation(), TEMPSUMMON_CORPSE_TIMED_DESPAWN, 3000ms);
                             break;
                         case EVENT_SUMMON_ADDS_5:
-                            Talk(SAY_ADDS_3);
+                            TalkBeforeReveal(SAY_ADDS_3, SOUND_ADDS_3);
                             phase = 3;
                             summonCount = 6;
                             me->SummonCreature(NPC_HAGARA_TRASH_TWILIGHT_PORTAL, portalPos[0]);
@@ -628,7 +718,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
                                 me->SummonCreature(NPC_CORRUPTED_FRAGMENT, portalPos[1].GetPositionX()+ frand(-2.0f, 2.0f), portalPos[1].GetPositionY() + frand(-2.0f, 2.0f), portalPos[1].GetPositionZ() + 1.0f, portalPos[1].GetOrientation(), TEMPSUMMON_CORPSE_TIMED_DESPAWN, 3000ms);
                             break;
                         case EVENT_SUMMON_ADDS_7:
-                            Talk(SAY_ADDS_4);
+                            TalkBeforeReveal(SAY_ADDS_4, SOUND_ADDS_4);
                             phase = 5;
                             summonCount = 1;
                             me->SummonCreature(NPC_LIEUTENANT_SHARA, portalPos[1], TEMPSUMMON_CORPSE_TIMED_DESPAWN, 3000ms);
@@ -645,11 +735,16 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             break;
                         case EVENT_SHATTERED_ICE:
                         {
-                            Unit* target = NULL;
-                            target = SelectTarget(SELECT_TARGET_RANDOM, 1, 0.0f, true);
-                            if (!target)
-                                target = SelectTarget(SELECT_TARGET_RANDOM, 0, 0.0f, true);
-                            
+                            Unit* target = nullptr;
+                            if (_soloPlayerGuid)
+                                target = GetSoloCombatPlayer();
+                            else
+                            {
+                                target = SelectTarget(SELECT_TARGET_RANDOM, 1, 0.0f, true);
+                                if (!target)
+                                    target = SelectTarget(SELECT_TARGET_RANDOM, 0, 0.0f, true);
+                            }
+
                             if (target)
                                 DoCast(target, SPELL_SHATTERED_ICE);
 
@@ -666,6 +761,13 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             break;
                         case EVENT_ICE_LANCE:
                         {
+                            if (_soloPlayerGuid)
+                            {
+                                Talk(SAY_ICE_LANCE);
+                                events.ScheduleEvent(EVENT_SOLO_ICE_LANCE_AIM, 0);
+                                break;
+                            }
+
                             UnitList targets;
                             SelectTargetList(targets, 3, SELECT_TARGET_NEAREST, 0.0f, true);
                             if (targets.empty())
@@ -682,10 +784,17 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             }
                             break;
                         }
+                        case EVENT_SOLO_ICE_LANCE_AIM:
+                            if (Player* player = GetSoloCombatPlayer())
+                                AimSoloIceLance(*player);
+                            events.ScheduleEvent(EVENT_SOLO_ICE_LANCE_AIM, SoloIceLanceInterval);
+                            break;
                         case EVENT_FROZEN_TEMPEST_1:
+                            ClearSoloIceProjectile();
                             events.CancelEvent(EVENT_SHATTERED_ICE);
                             events.CancelEvent(EVENT_ICY_TOMB);
                             events.CancelEvent(EVENT_ICE_LANCE);
+                            events.CancelEvent(EVENT_SOLO_ICE_LANCE_AIM);
                             events.CancelEvent(EVENT_FOCUSED_ASSAULT);
                             me->SetReactState(REACT_PASSIVE);
                             me->AttackStop();                            
@@ -768,11 +877,15 @@ class boss_hagara_the_stormbinder: public CreatureScript
                         }
                         case EVENT_ICICLE:
                         {
-                            UnitList targets;
-                            SelectTargetList(targets, RAID_MODE(3, 7), SELECT_TARGET_RANDOM, 0.0f, true);
-                            if (!targets.empty())
-                                for (UnitList::const_iterator itr = targets.begin(); itr != targets.end(); ++itr)
-                                    DoCast((*itr), SPELL_ICICLE, true);
+                            if (_soloPlayerGuid)
+                                AimSoloIcicle();
+                            else
+                            {
+                                UnitList targets;
+                                SelectTargetList(targets, RAID_MODE(3, 7), SELECT_TARGET_RANDOM, 0.0f, true);
+                                for (Unit* target : targets)
+                                    DoCast(target, SPELL_ICICLE, true);
+                            }
                             events.ScheduleEvent(EVENT_ICICLE, urand(8000, 9000));
                             break;
                         }
@@ -781,9 +894,11 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             events.ScheduleEvent(EVENT_FROSTFLAKE, urand(9000, 12000));
                             break;
                         case EVENT_ELECTRICAL_STORM_1:
+                            ClearSoloIceProjectile();
                             events.CancelEvent(EVENT_SHATTERED_ICE);
                             events.CancelEvent(EVENT_ICY_TOMB);
                             events.CancelEvent(EVENT_ICE_LANCE);
+                            events.CancelEvent(EVENT_SOLO_ICE_LANCE_AIM);
                             events.CancelEvent(EVENT_FOCUSED_ASSAULT);
                             me->SetReactState(REACT_PASSIVE);
                             me->AttackStop();                            
@@ -795,25 +910,36 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             crystalCount = 4;
                             phase = 10;
                             Talk(SAY_LIGHTNING);
-                            switch (GetDifficulty())
+                            if (_soloPlayerGuid)
                             {
-                                case RAID_DIFFICULTY_10MAN_NORMAL:
-                                    for (uint8 i = 0; i < 4; ++i)
-                                        if (Creature* pCronductor = me->SummonCreature(NPC_CRYSTAL_CONDUCTOR, crystalconductorPos[i + 4]))
-                                            pCronductor->CastSpell(me, SPELL_CRYSTALLINE_TETHER_2);
+                                if (!SummonSoloConductors())
+                                {
+                                    EnterEvadeMode();
                                     break;
-                                case RAID_DIFFICULTY_10MAN_HEROIC:
-                                    crystalCount += 4;
-                                    for (uint8 i = 0; i < 4; ++i)
-                                        if (Creature* pCronductor = me->SummonCreature(NPC_CRYSTAL_CONDUCTOR, crystalconductorPos[i + 4]))
-                                            pCronductor->CastSpell(me, SPELL_CRYSTALLINE_TETHER_2);
-                                // no break
-                                case RAID_DIFFICULTY_25MAN_NORMAL:
-                                case RAID_DIFFICULTY_25MAN_HEROIC:
-                                    for (uint8 i = 0; i < 4; ++i)
-                                        if (Creature* pCronductor = me->SummonCreature(NPC_CRYSTAL_CONDUCTOR, crystalconductorPos[i]))
-                                            pCronductor->CastSpell(me, SPELL_CRYSTALLINE_TETHER_2);
-                                    break;
+                                }
+                            }
+                            else
+                            {
+                                switch (GetDifficulty())
+                                {
+                                    case RAID_DIFFICULTY_10MAN_NORMAL:
+                                        for (uint8 i = 0; i < 4; ++i)
+                                            if (Creature* pCronductor = me->SummonCreature(NPC_CRYSTAL_CONDUCTOR, crystalconductorPos[i + 4]))
+                                                pCronductor->CastSpell(me, SPELL_CRYSTALLINE_TETHER_2);
+                                        break;
+                                    case RAID_DIFFICULTY_10MAN_HEROIC:
+                                        crystalCount += 4;
+                                        for (uint8 i = 0; i < 4; ++i)
+                                            if (Creature* pCronductor = me->SummonCreature(NPC_CRYSTAL_CONDUCTOR, crystalconductorPos[i + 4]))
+                                                pCronductor->CastSpell(me, SPELL_CRYSTALLINE_TETHER_2);
+                                    // no break
+                                    case RAID_DIFFICULTY_25MAN_NORMAL:
+                                    case RAID_DIFFICULTY_25MAN_HEROIC:
+                                        for (uint8 i = 0; i < 4; ++i)
+                                            if (Creature* pCronductor = me->SummonCreature(NPC_CRYSTAL_CONDUCTOR, crystalconductorPos[i]))
+                                                pCronductor->CastSpell(me, SPELL_CRYSTALLINE_TETHER_2);
+                                        break;
+                                }
                             }
                             
                             me->SummonCreature(NPC_BOUND_LIGHTNING_ELEMENTAL, circlePos[0][3]);
@@ -824,8 +950,18 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             if (IsHeroic())
                                 events.ScheduleEvent(EVENT_STORM_PILLARS, 5000);
                             break;
+                        case EVENT_SOLO_LIGHTNING_CHARGE:
+                            UpdateSoloLightningCharge();
+                            if (phase == 10)
+                                events.ScheduleEvent(EVENT_SOLO_LIGHTNING_CHARGE, SoloLightningCheckInterval);
+                            break;
                         case EVENT_STORM_PILLARS:
-                            if (Unit* target = SelectTarget(SELECT_TARGET_RANDOM, 0, 0.0f, true))
+                            if (_soloPlayerGuid)
+                            {
+                                if (Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid); player && player->IsAlive() && !player->IsGameMaster())
+                                    DoCast(player, SPELL_STORM_PILLAR, true);
+                            }
+                            else if (SelectTarget(SELECT_TARGET_RANDOM, 0, 0.0f, true))
                                 DoCastAOE(SPELL_STORM_PILLARS, true);
                             events.ScheduleEvent(EVENT_STORM_PILLARS, urand(5000, 10000));
                             break;
@@ -851,9 +987,226 @@ class boss_hagara_the_stormbinder: public CreatureScript
             uint8 phase;
             uint8 summonCount;
             uint8 crystalCount;
+            ObjectGuid _soloPlayerGuid;
+            std::array<ObjectGuid, 4> _soloConductors{};
+            uint32 _soloChargeExpires = 0;
+            EventMap _soloIceProjectileEvents;
+            IceProjectile const* _soloIceProjectile = nullptr;
+            ObjectGuid _soloIceProjectileGuid;
+            Position _soloIceProjectileEnd;
+            Position _soloIceProjectilePrevious;
+
+            void TalkBeforeReveal(uint8 group, uint32 soundId)
+            {
+                // Hagara is server-invisible during the intro. Play the voice without an object GUID.
+                WorldPackets::Misc::PlaySound voice(ObjectGuid::Empty, soundId);
+                WorldPacket const* voicePacket = voice.Write();
+                float const range = sWorld->getFloatConfig(CONFIG_LISTEN_RANGE_YELL);
+
+                for (auto const& reference : me->GetMap()->GetPlayers())
+                {
+                    Player* player = reference.GetSource();
+                    if (!player || !me->IsWithinDistInMap(player, range))
+                        continue;
+
+                    LocaleConstant const locale = player->GetSession()->GetSessionDbLocaleIndex();
+                    std::string const text = sCreatureTextMgr->GetLocalizedChatString(me->GetEntry(), me->GetGender(), group, 0, locale);
+                    WorldPacket chat;
+                    ChatHandler::BuildChatPacket(chat, CHAT_MSG_MONSTER_YELL, LANG_UNIVERSAL, me, nullptr, text, 0, "", locale);
+                    player->SendDirectMessage(voicePacket);
+                    player->SendDirectMessage(&chat);
+                }
+            }
+
+            bool SummonSoloConductors()
+            {
+                for (std::size_t i = 0; i < _soloConductors.size(); ++i)
+                {
+                    Creature* conductor = me->SummonCreature(NPC_CRYSTAL_CONDUCTOR, crystalconductorPos[i + 4]);
+                    if (!conductor)
+                        return false;
+
+                    _soloConductors[i] = conductor->GetGUID();
+                    conductor->AI()->SetData(DATA_SOLO_LIGHTNING, 1);
+                    conductor->CastSpell(me, SPELL_CRYSTALLINE_TETHER_2);
+                }
+
+                me->TextEmote("Kill the lightning elemental near a conductor to start the circuit!", nullptr, true);
+                events.ScheduleEvent(EVENT_SOLO_LIGHTNING_CHARGE, SoloLightningCheckInterval);
+                return true;
+            }
+
+            void UpdateSoloLightningCharge()
+            {
+                Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid);
+                if (!player || !player->IsAlive() || player->IsGameMaster())
+                    return;
+
+                bool const hasCharge = events.GetTimer() < _soloChargeExpires;
+                for (ObjectGuid const& guid : _soloConductors)
+                {
+                    Creature* conductor = ObjectAccessor::GetCreature(*me, guid);
+                    if (!conductor || !player->IsWithinDistInMap(conductor, SoloLightningTransferRange, true, false, false))
+                        continue;
+
+                    bool const overloaded = conductor->AI()->GetData(DATA_CRYSTAL_OVERLOADED) != 0;
+                    if (overloaded == hasCharge)
+                        continue;
+
+                    if (hasCharge)
+                    {
+                        conductor->AI()->DoAction(ACTION_SOLO_OVERLOAD);
+                        if (phase != 10)
+                            return; // The final overload ended the phase and cleared the charge.
+                    }
+                    else
+                        me->TextEmote("You picked up a charge. Reach another conductor within 15 seconds!", player, true);
+
+                    _soloChargeExpires = events.GetTimer() + SoloLightningChargeDuration;
+                    if (Aura* charge = me->AddAura(SPELL_LIGHTNING_ROD_2, player))
+                    {
+                        charge->SetMaxDuration(SoloLightningChargeDuration);
+                        charge->SetDuration(SoloLightningChargeDuration);
+                    }
+                    return;
+                }
+            }
+
+            void ClearSoloLightning()
+            {
+                events.CancelEvent(EVENT_SOLO_LIGHTNING_CHARGE);
+                if (_soloChargeExpires)
+                    if (Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid))
+                        player->RemoveAurasDueToSpell(SPELL_LIGHTNING_ROD_2, me->GetGUID());
+
+                _soloChargeExpires = 0;
+                _soloConductors.fill(ObjectGuid::Empty);
+            }
+
+            Player* GetSoloCombatPlayer() const
+            {
+                Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid);
+                return player && player->IsAlive() && !player->IsGameMaster() ? player : nullptr;
+            }
+
+            void AimSoloIceLance(Player const& player)
+            {
+                Position const* anchor = &icelancePos[0];
+                for (Position const& position : icelancePos)
+                    if (position.GetExactDist2dSq(player) < anchor->GetExactDist2dSq(player))
+                        anchor = &position;
+
+                float const facing = anchor->GetAbsoluteAngle(player);
+                float const distance = anchor->GetExactDist2d(player) + SoloIceLanceOvershoot;
+                Position const start = {anchor->GetPositionX(), anchor->GetPositionY(), SoloIceProjectileHeight, facing};
+                Position const end = {start.GetPositionX() + distance * std::cos(facing),
+                    start.GetPositionY() + distance * std::sin(facing), SoloIceProjectileHeight, facing};
+                StartSoloIceProjectile(start, end, SoloIceLance);
+            }
+
+            void AimSoloIcicle()
+            {
+                Player* player = GetSoloCombatPlayer();
+                if (phase != 11 || !player)
+                    return;
+
+                float const angle = centerPos.GetAbsoluteAngle(player);
+                float const x = SoloIcicleArenaRadius * std::cos(angle);
+                float const y = SoloIcicleArenaRadius * std::sin(angle);
+                float const facing = Position::NormalizeOrientation(angle + float(M_PI));
+                Position const start = {centerPos.GetPositionX() + x, centerPos.GetPositionY() + y, SoloIceProjectileHeight, facing};
+                Position const end = {centerPos.GetPositionX() - x, centerPos.GetPositionY() - y, SoloIceProjectileHeight, facing};
+                StartSoloIceProjectile(start, end, SoloIcicle);
+            }
+
+            void StartSoloIceProjectile(Position const& start, Position const& end, IceProjectile const& projectile)
+            {
+                ClearSoloIceProjectile();
+                // The projectile appears during windup and keeps its original heading.
+                uint32 const lifetime = projectile.Windup + uint32(1000.0f * start.GetExactDist2d(end) / projectile.Speed) + 500;
+                Creature* spear = me->SummonCreature(WORLD_TRIGGER, start, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(lifetime));
+                if (!spear)
+                    return;
+
+                spear->SetCanFly(true);
+                spear->SetDisableGravity(true);
+                Aura* visual = spear->AddAura(SPELL_ICE_LANCE_DUMMY, spear);
+                if (!visual)
+                {
+                    spear->DespawnOrUnsummon();
+                    return;
+                }
+                visual->SetMaxDuration(lifetime);
+                visual->SetDuration(lifetime);
+
+                _soloIceProjectile = &projectile;
+                _soloIceProjectileGuid = spear->GetGUID();
+                _soloIceProjectileEnd = end;
+                _soloIceProjectileEvents.ScheduleEvent(EVENT_SOLO_ICE_PROJECTILE_LAUNCH, projectile.Windup);
+            }
+
+            void LaunchSoloIceProjectile()
+            {
+                Creature* spear = ObjectAccessor::GetCreature(*me, _soloIceProjectileGuid);
+                if (!_soloIceProjectile || !spear)
+                    return;
+
+                _soloIceProjectilePrevious = spear->GetPosition();
+                Movement::MoveSplineInit movement(spear);
+                movement.MoveTo(_soloIceProjectileEnd.GetPositionX(), _soloIceProjectileEnd.GetPositionY(), _soloIceProjectileEnd.GetPositionZ(), false);
+                movement.SetFly();
+                movement.SetVelocity(_soloIceProjectile->Speed);
+                if (movement.Launch() <= 0)
+                {
+                    ClearSoloIceProjectile();
+                    return;
+                }
+
+                _soloIceProjectileEvents.ScheduleEvent(EVENT_SOLO_ICE_PROJECTILE_COLLISION, SoloIceProjectileCheckInterval);
+            }
+
+            void CheckSoloIceProjectileCollision()
+            {
+                Creature* spear = ObjectAccessor::GetCreature(*me, _soloIceProjectileGuid);
+                Player* player = GetSoloCombatPlayer();
+                if (!_soloIceProjectile || !spear || !player)
+                    return;
+
+                // Sweep between sampled positions so a slow server tick cannot skip a player on the path.
+                Position const current = spear->GetPosition();
+                float const dx = current.GetPositionX() - _soloIceProjectilePrevious.GetPositionX();
+                float const dy = current.GetPositionY() - _soloIceProjectilePrevious.GetPositionY();
+                float const px = player->GetPositionX() - _soloIceProjectilePrevious.GetPositionX();
+                float const py = player->GetPositionY() - _soloIceProjectilePrevious.GetPositionY();
+                float const lengthSquared = dx * dx + dy * dy;
+                float const progress = lengthSquared > 0.0f ? std::clamp((px * dx + py * dy) / lengthSquared, 0.0f, 1.0f) : 0.0f;
+                float const offsetX = px - progress * dx;
+                float const offsetY = py - progress * dy;
+                float const hitRadius = _soloIceProjectile->HitRadius;
+                if (offsetX * offsetX + offsetY * offsetY <= hitRadius * hitRadius &&
+                    std::fabs(player->GetPositionZ() - current.GetPositionZ()) <= hitRadius)
+                {
+                    spear->CastSpell(player, _soloIceProjectile->DamageSpell, true);
+                    return;
+                }
+
+                _soloIceProjectilePrevious = current;
+                _soloIceProjectileEvents.ScheduleEvent(EVENT_SOLO_ICE_PROJECTILE_COLLISION, SoloIceProjectileCheckInterval);
+            }
+
+            void ClearSoloIceProjectile()
+            {
+                _soloIceProjectileEvents.Reset();
+                if (Creature* spear = ObjectAccessor::GetCreature(*me, _soloIceProjectileGuid))
+                    spear->DespawnOrUnsummon();
+                _soloIceProjectileGuid = ObjectGuid::Empty;
+                _soloIceProjectile = nullptr;
+            }
 
             void SpecialPhaseEnd()
             {
+                ClearSoloLightning();
+                ClearSoloIceProjectile();
                 specialPhase = false;
                 events.CancelEvent(EVENT_ICICLE);
                 events.CancelEvent(EVENT_WATERY_ENTRENCHMENT);
@@ -880,7 +1233,8 @@ class boss_hagara_the_stormbinder: public CreatureScript
                 DoCast(me, SPELL_FEEDBACK, true);
 
                 events.ScheduleEvent(EVENT_ICE_LANCE, 12000);
-                events.ScheduleEvent(EVENT_ICY_TOMB, 20000);
+                if (!_soloPlayerGuid)
+                    events.ScheduleEvent(EVENT_ICY_TOMB, 20000);
                 events.ScheduleEvent(EVENT_FOCUSED_ASSAULT, 15000);
                 events.ScheduleEvent(EVENT_SHATTERED_ICE, urand(20000, 30500));
                 
@@ -1411,14 +1765,14 @@ class npc_hagara_the_stormbinder_ice_lance : public CreatureScript
 
             void SetGUID(ObjectGuid guid, int32 type) override
             {
-                if (type == DATA_ICE_LANCE_GUID)
-                {
-                    targetPlayer = guid;
-                    if (Player* player = ObjectAccessor::FindPlayer(guid))
-                        DoCast(player, SPELL_TARGET);
-                    else
-                        me->DespawnOrUnsummon();
-                }
+                if (type != DATA_ICE_LANCE_GUID)
+                    return;
+
+                targetPlayer = guid;
+                if (Player* player = ObjectAccessor::GetPlayer(*me, guid))
+                    DoCast(player, SPELL_TARGET);
+                else
+                    me->DespawnOrUnsummon();
             }
 
             ObjectGuid GetGUID(int32 type) const override
@@ -1657,61 +2011,81 @@ class npc_hagara_the_stormbinder_crystal_conductor : public CreatureScript
 
             void SpellHit(Unit* caster, const SpellInfo* spell) override
             {
-                if ((spell->Id == SPELL_OVERLOAD_2 || spell->Id == SPELL_LIGHTNING_CONDUIT_DUMMY_1) && !bOverloaded)
-                {
-                    bOverloaded = true;
+                if (!_soloConductor && (spell->Id == SPELL_OVERLOAD_2 || spell->Id == SPELL_LIGHTNING_CONDUIT_DUMMY_1))
+                    Overload(spell->Id == SPELL_LIGHTNING_CONDUIT_DUMMY_1 ? caster : nullptr);
+            }
 
-                    DoCast(me, SPELL_LIGHTNING_ROD_2, true);
-                    Talk(ANN_OVERLOAD);
+            void DoAction(int32 action) override
+            {
+                if (_soloConductor && action == ACTION_SOLO_OVERLOAD)
+                    Overload(nullptr);
+            }
 
-                    events.ScheduleEvent(EVENT_CHECK_PLAYERS, 2000);
-
-                    bool achievement = false;
-                    if (spell->Id == SPELL_LIGHTNING_CONDUIT_DUMMY_1 && caster)
-                    {
-                        uint32 chainLength = 0;
-                        std::set<Unit*> visitedGuids;
-                        std::queue<Unit*> connected;
-                        connected.push(caster);
-                        while (connected.size())
-                        {
-                            Unit* link = connected.front();
-                            connected.pop();
-
-                            if (visitedGuids.find(link) != visitedGuids.end())
-                                continue;
-                            visitedGuids.insert(link);
-
-                            if (link->GetTypeId() == TYPEID_PLAYER)
-                                ++chainLength;
-                            else if (link->GetTypeId() == TYPEID_UNIT && link->GetEntry() == NPC_CRYSTAL_CONDUCTOR)
-                                continue;
-
-                            Unit::AuraApplicationMap const& map = link->GetAppliedAuras();
-                            for (Unit::AuraApplicationMap::const_iterator itr = map.begin(); itr != map.end(); ++itr)
-                                if (AuraApplication* auraApp = itr->second)
-                                    if (auraApp->GetBase()->GetId() == SPELL_LIGHTNING_CONDUIT_DUMMY_1 || auraApp->GetBase()->GetId() == SPELL_LIGHTNING_CONDUIT_DUMMY_2)
-                                        if (Unit* caster = auraApp->GetBase()->GetCaster())
-                                            connected.push(caster);
-                        }
-                        uint32 reqPlayers = me->GetInstanceScript() ? me->GetInstanceScript()->instance->GetPlayersCountExceptGMs() : 0;
-                        achievement = chainLength >= reqPlayers;
-                    }
-
-                    if (Creature* pHagara = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_HAGARA)))
-                    {
-                        pHagara->RemoveAura(SPELL_CRYSTALLINE_TETHER_2, me->GetGUID());
-                        pHagara->AI()->DoAction(achievement ? ACTION_CRYSTAL_DIED_ACH : ACTION_CRYSTAL_DIED);
-                    }
-                }
+            void SetData(uint32 type, uint32 value) override
+            {
+                if (type == DATA_SOLO_LIGHTNING)
+                    _soloConductor = value != 0;
             }
 
             uint32 GetData(uint32 type) const override
             {
                 if (type == DATA_CRYSTAL_OVERLOADED)
                     return (uint32)bOverloaded;
+                if (type == DATA_SOLO_LIGHTNING)
+                    return _soloConductor;
 
                 return 0;
+            }
+
+            void Overload(Unit* chainStarter)
+            {
+                if (bOverloaded)
+                    return;
+
+                bOverloaded = true;
+                DoCast(me, SPELL_LIGHTNING_ROD_2, true);
+                Talk(ANN_OVERLOAD);
+                if (!_soloConductor)
+                    events.ScheduleEvent(EVENT_CHECK_PLAYERS, 2000);
+
+                bool achievement = false;
+                if (chainStarter)
+                {
+                    uint32 chainLength = 0;
+                    std::set<Unit*> visitedGuids;
+                    std::queue<Unit*> connected;
+                    connected.push(chainStarter);
+                    while (connected.size())
+                    {
+                        Unit* link = connected.front();
+                        connected.pop();
+
+                        if (visitedGuids.find(link) != visitedGuids.end())
+                            continue;
+                        visitedGuids.insert(link);
+
+                        if (link->GetTypeId() == TYPEID_PLAYER)
+                            ++chainLength;
+                        else if (link->GetTypeId() == TYPEID_UNIT && link->GetEntry() == NPC_CRYSTAL_CONDUCTOR)
+                            continue;
+
+                        Unit::AuraApplicationMap const& map = link->GetAppliedAuras();
+                        for (Unit::AuraApplicationMap::const_iterator itr = map.begin(); itr != map.end(); ++itr)
+                            if (AuraApplication* auraApp = itr->second)
+                                if (auraApp->GetBase()->GetId() == SPELL_LIGHTNING_CONDUIT_DUMMY_1 || auraApp->GetBase()->GetId() == SPELL_LIGHTNING_CONDUIT_DUMMY_2)
+                                    if (Unit* caster = auraApp->GetBase()->GetCaster())
+                                        connected.push(caster);
+                    }
+                    uint32 reqPlayers = instance ? instance->instance->GetPlayersCountExceptGMs() : 0;
+                    achievement = chainLength >= reqPlayers;
+                }
+
+                if (instance)
+                    if (Creature* pHagara = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_HAGARA)))
+                    {
+                        pHagara->RemoveAura(SPELL_CRYSTALLINE_TETHER_2, me->GetGUID());
+                        pHagara->AI()->DoAction(achievement ? ACTION_CRYSTAL_DIED_ACH : ACTION_CRYSTAL_DIED);
+                    }
             }
 
             void UpdateAI(uint32 diff) override
@@ -1736,6 +2110,7 @@ class npc_hagara_the_stormbinder_crystal_conductor : public CreatureScript
         private:
             InstanceScript* instance;
             bool bOverloaded;
+            bool _soloConductor = false;
             EventMap events;
         };
 
@@ -1775,8 +2150,13 @@ class npc_hagara_the_stormbinder_bound_lightning_elemental : public CreatureScri
 
             void JustDied(Unit* /*killer*/) override
             {
-                if (Creature* creature = me->FindNearestCreature(NPC_CRYSTAL_CONDUCTOR, 100.0f))
-                    DoCast(creature, SPELL_OVERLOAD_2, true);
+                if (Creature* conductor = me->FindNearestCreature(NPC_CRYSTAL_CONDUCTOR, 100.0f))
+                {
+                    if (conductor->AI()->GetData(DATA_SOLO_LIGHTNING))
+                        conductor->AI()->DoAction(ACTION_SOLO_OVERLOAD);
+                    else
+                        DoCast(conductor, SPELL_OVERLOAD_2, true);
+                }
                 me->DespawnOrUnsummon(3000);                
             }
 
