@@ -16,6 +16,7 @@
 */
 
 #include "ScriptPCH.h"
+#include "CreatureTextMgr.h"
 #include "dragon_soul.h"
 
 enum Adds
@@ -130,9 +131,6 @@ enum Spells
     SPELL_SHADOW_GAZE               = 109391,
     SPELL_BLOOD_OF_GORATH_DUMMY_3   = 103932,
 
-    // Deathwing (Ultraxion event)
-    SPELL_MOLTEN_METEOR             = 108832,
-
     // Twilight Assaulter
     SPELL_TWLIGHT_FLAMES_CHANNEL    = 105655,
     SPELL_TWILIGHT_FLAMES_DMG       = 105579,
@@ -221,12 +219,6 @@ enum Events
     EVENT_DEATHWING_INTRO_4     = 39,
     EVENT_DEATHWING_INTRO_5     = 40,
     
-    EVENT_DEATHWING_OOC_VISUAL  = 41,
-    EVENT_DEATHWING_OOC_CAST_1  = 42,
-    EVENT_DEATHWING_OOC_CAST_2  = 43,
-    EVENT_DEATHWING_OOC_CAST_3  = 44,
-    EVENT_DEATHWING_OOC_RESET   = 45,
-
     EVENT_DRAGONS_INTRO_1       = 46,
     EVENT_DRAGONS_INTRO_2       = 47,
     EVENT_DRAGONS_INTRO_3       = 48,
@@ -259,27 +251,25 @@ enum Events
     EVENT_CHARGE_DRAGON_SOUL    = 68,
 
     EVENT_EMOTE_CHANNEL_VIS     = 69,
+    EVENT_SOLO_ASSAULTER_ENGAGE = 70,
+    EVENT_DEATHWING_HIDE         = 71,
+    EVENT_SOLO_ASSAULTER_LAND    = 72,
 };
 
 enum Misc
 {
-    POINT_OOC_1     = 1,
-    POINT_OOC_2     = 2,
-    POINT_OOC_3     = 3,
-    POINT_EVENT_1   = 4,
     POINT_LAST      = 5,
     POINT_ASSAULTER = 6,
+    POINT_SOLO_ASSAULTER_LAND = 7,
 };
 
-const Position DeathwingEventPos = {-1648.428f, -2380.605f, 387.681f, 0.0f}; 
-const Position DeathwingDespawnPos = {-1417.52f, -2193.82f, 374.776f, 0.0f}; 
-
-const Position DeathwingOOCVisual[3] =
+enum DeathwingSceneAction
 {
-    {-1671.63f, -2349.82f, 376.255f, 0.0f},
-    {-1417.52f, -2193.82f, 374.776f, 0.0f},
-    {-1895.28f, -2224.41f, 373.882f, 0.0f}
+    ACTION_DEATHWING_DEPART = 13,
 };
+
+const Position DeathwingEventPos = {-1648.428f, -2380.605f, 387.681f, 3.195251f};
+const Position DeathwingDespawnPos = {-1417.52f, -2193.82f, 374.776f, 0.0f};
 
 class npc_dragon_soul_ancient_water_lord : public CreatureScript
 {
@@ -1299,7 +1289,8 @@ class npc_dragon_soul_thrall : public CreatureScript
                     player->SEND_GOSSIP_MENU(player->GetGossipTextId(creature), creature->GetGUID());
                     return true;
                 }
-                else if (instance->GetBossState(DATA_HAGARA) == DONE && instance->GetData(DATA_DRAGON_SOUL_EVENT) == DONE && instance->GetData(DATA_ULTRAXION_TRASH) != DONE && instance->GetBossState(DATA_ULTRAXION) != DONE)
+                else if (instance->GetData(DATA_DRAGON_SOUL_EVENT) == DONE &&
+                    CanStartGauntlet(instance->GetData(DATA_ULTRAXION_TRASH)) && instance->GetBossState(DATA_ULTRAXION) != DONE)
                 {
                     player->ADD_GOSSIP_ITEM_DB(GOSSIP_MENU_ULTRAXION_START, 1, GOSSIP_MENU_ULTRAXION_START, GOSSIP_ACTION_INFO_DEF + 2);
                     player->SEND_GOSSIP_MENU(player->GetGossipTextId(creature), creature->GetGUID());
@@ -1314,14 +1305,19 @@ class npc_dragon_soul_thrall : public CreatureScript
         bool OnGossipSelect(Player* player, Creature* creature, uint32 sender, uint32 action) override
         {
             InstanceScript* instance = creature->GetInstanceScript();
+            if (!instance || player->IsInCombat() || !creature->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP) ||
+                instance->GetBossState(DATA_HAGARA) != DONE || instance->GetBossState(DATA_ULTRAXION) == DONE)
+                return true;
 
-            if (sender == GOSSIP_MENU_ULTRAXION_START && action == GOSSIP_ACTION_INFO_DEF + 1)
+            if (sender == GOSSIP_MENU_ULTRAXION_START && action == GOSSIP_ACTION_INFO_DEF + 1 &&
+                instance->GetData(DATA_DRAGON_SOUL_EVENT) != DONE)
             {
                 player->CLOSE_GOSSIP_MENU();
                 creature->AI()->DoAction(ACTION_AFTER_HAGARA);
                 creature->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
             }
-            else if (sender == GOSSIP_MENU_ULTRAXION_START && action == GOSSIP_ACTION_INFO_DEF + 2)
+            else if (sender == GOSSIP_MENU_ULTRAXION_START && action == GOSSIP_ACTION_INFO_DEF + 2 &&
+                instance->GetData(DATA_DRAGON_SOUL_EVENT) == DONE && CanStartGauntlet(instance->GetData(DATA_ULTRAXION_TRASH)))
             {
                 player->CLOSE_GOSSIP_MENU();
                 creature->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
@@ -1330,23 +1326,33 @@ class npc_dragon_soul_thrall : public CreatureScript
             return true;
         }
 
+        static bool CanStartGauntlet(uint32 state)
+        {
+            return state == NOT_STARTED || state == FAIL;
+        }
+
         struct npc_dragon_soul_thrallAI : public ScriptedAI
         {
             npc_dragon_soul_thrallAI(Creature* creature) : ScriptedAI(creature) 
             {
                 instance = creature->GetInstanceScript();
+                me->setActive(true);
             }
 
             void Reset() override
             {
                 events.Reset();
-                if (InstanceScript* instance = me->GetInstanceScript())
-                    if (instance->GetBossState(DATA_ULTRAXION) == DONE)
-                        return;
-                    else if (instance->GetData(DATA_ULTRAXION_TRASH) == DONE)
-                        me->AI()->DoAction(ACTION_LOAD_TRASH);
-                    else if (instance->GetData(DATA_DRAGON_SOUL_EVENT) == DONE)
-                        me->AI()->DoAction(ACTION_LOAD_EVENT);
+                if (!instance || instance->GetBossState(DATA_ULTRAXION) == DONE)
+                    return;
+
+                uint32 const state = instance->GetData(DATA_ULTRAXION_TRASH);
+                if (state == IN_PROGRESS || state == SPECIAL)
+                    instance->SetData(DATA_ULTRAXION_TRASH, FAIL);
+
+                if (state == DONE)
+                    DoAction(ACTION_LOAD_TRASH);
+                else if (instance->GetData(DATA_DRAGON_SOUL_EVENT) == DONE)
+                    DoAction(ACTION_LOAD_EVENT);
 
                 if (InstanceScript* instance = me->GetInstanceScript())
                     if (instance->GetBossState(DATA_ULTRAXION) != DONE && instance->GetData(DATA_DRAGON_SOUL_EVENT) == DONE)
@@ -1368,13 +1374,10 @@ class npc_dragon_soul_thrall : public CreatureScript
                         events.ScheduleEvent(EVENT_AFTER_HAGARA, 1000);
                         break;
                     case ACTION_SPAWN_DRAGONS:
-                        events.ScheduleEvent(EVENT_SPAWN_DRAGONS, 1000);
-                        break;
-                    case ACTION_ALEXSTRASZA:
-                        events.ScheduleEvent(EVENT_DRAGONS_INTRO_1, 16000);
+                        events.RescheduleEvent(EVENT_SPAWN_DRAGONS, 500);
                         break;
                     case ACTION_START_ULTRAXION:
-                        events.ScheduleEvent(EVENT_ULTRAXION_NEAR, 12000);
+                        events.RescheduleEvent(EVENT_DEATHWING_INTRO_3, 500);
                         break;
                     case ACTION_LOAD_EVENT:
                         events.ScheduleEvent(EVENT_LOAD_EVENT, 5000);
@@ -1398,6 +1401,9 @@ class npc_dragon_soul_thrall : public CreatureScript
                     switch (eventId)
                     {
                         case EVENT_LOAD_EVENT:
+                            if (!CanStartGauntlet(instance->GetData(DATA_ULTRAXION_TRASH)))
+                                break;
+
                             if (Creature* Ysera = me->FindNearestCreature(NPC_YSERA_THE_AWAKENED, 300.0f))
                                 Ysera->CastSpell(Ysera, SPELL_CHARGING_UP_DREAMS);
                             if (Creature* Nozdormu = me->FindNearestCreature(NPC_NOZDORMU_THE_TIMELESS_ONE, 300.0f))
@@ -1427,10 +1433,10 @@ class npc_dragon_soul_thrall : public CreatureScript
                            events.ScheduleEvent(EVENT_LOAD_TRASH_2, 1000);
                            break;
                         case EVENT_LOAD_TRASH_2:
+                            me->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
                             if (Creature* DragonSoul = me->FindNearestCreature(NPC_THE_DRAGON_SOUL, 300.0f))
                             {
                                 DragonSoul->GetMotionMaster()->MovePoint(0, DragonSoul->GetPositionX(), DragonSoul->GetPositionY(), DragonSoul->GetPositionZ() + 7);
-                                me->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
                                 me->SetFacingToObject(DragonSoul);
                                 me->GetMotionMaster()->MovePoint(0, me->GetPositionX(), me->GetPositionY(), me->GetPositionZ() + 3);
                                 if (Creature* Ysera = me->FindNearestCreature(NPC_YSERA_THE_AWAKENED, 300.0f))
@@ -1453,13 +1459,8 @@ class npc_dragon_soul_thrall : public CreatureScript
                                     Kalecgos->SetFacingToObject(DragonSoul);
                                     Kalecgos->GetMotionMaster()->MovePoint(0, Kalecgos->GetPositionX(), Kalecgos->GetPositionY(), Kalecgos->GetPositionZ() + 3);
                                 }
-                                if (Creature* pUltraxion = me->SummonCreature(NPC_ULTRAXION, ultraxionPos[0]))
-                                {
-                                    pUltraxion->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NOT_SELECTABLE);
-                                    pUltraxion->SetPhaseMask(17, true);
-                                    pUltraxion->CastSpell(pUltraxion, 109906);
-                                }
                             }
+                            SpawnUltraxion();
                             break;
                         case EVENT_TRASH_WIPE_CHECK:
                             {
@@ -1554,9 +1555,26 @@ class npc_dragon_soul_thrall : public CreatureScript
                             instance->SetData(DATA_DRAGON_SOUL_EVENT, DONE);
                             break;
                         case EVENT_SPAWN_DRAGONS:
+                            if (!CanStartGauntlet(instance->GetData(DATA_ULTRAXION_TRASH)))
+                                break;
+
+                            if (!EnsureSceneDeathwing())
+                            {
+                                me->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
+                                break;
+                            }
+
                             instance->SetData(DATA_ULTRAXION_TRASH, IN_PROGRESS);
-                            if (Creature* Deathwing = instance->instance->GetCreature(instance->GetGuidData(DATA_DRAGON_SOUL_EVENT)))
-                                Deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
+                            events.ScheduleEvent(EVENT_DEATHWING_INTRO_1, 1000);
+                            events.RescheduleEvent(EVENT_TRASH_WIPE_CHECK, 5000);
+                            break;
+                        case EVENT_DEATHWING_INTRO_1:
+                            SpeakAsDeathwing(SAY_DEATHWING_INTRO_1);
+                            events.ScheduleEvent(EVENT_DEATHWING_INTRO_2, 11000);
+                            break;
+                        case EVENT_DEATHWING_INTRO_2:
+                            SpeakAsDeathwing(SAY_DEATHWING_INTRO_2);
+                            events.ScheduleEvent(EVENT_DRAGONS_INTRO_1, 16000);
                             break;
                         case EVENT_DRAGONS_INTRO_1:
                             if (Creature* Alexstrasza = me->FindNearestCreature(NPC_ALEXSTRASZA_THE_LIFE_BINDER, 50.0f))
@@ -1601,14 +1619,32 @@ class npc_dragon_soul_thrall : public CreatureScript
                                     Kalecgos->SetFacingToObject(DragonSoul);
                                     Kalecgos->GetMotionMaster()->MovePoint(0, Kalecgos->GetPositionX(), Kalecgos->GetPositionY(), Kalecgos->GetPositionZ() + 3);
                                 }
-                                instance->SetData(DATA_ULTRAXION_TRASH, SPECIAL);
-                                events.ScheduleEvent(EVENT_NEXT_ASSAULTER, 5000);
-                                events.ScheduleEvent(EVENT_TRASH_WIPE_CHECK, 5000);
                             }
+                            // The visual focus can be missing while the summit grid is loading.
+                            instance->SetData(DATA_ULTRAXION_TRASH, SPECIAL);
+                            events.ScheduleEvent(EVENT_NEXT_ASSAULTER, 5000);
                             break;
                         case EVENT_NEXT_ASSAULTER:
                             instance->SetData(DATA_NEXT_ASSAULTER, 0);
                             events.ScheduleEvent(EVENT_NEXT_ASSAULTER, instance->GetData(DATA_NEXT_ASSAULTER));
+                            break;
+                        case EVENT_DEATHWING_INTRO_3:
+                            SpeakAsDeathwing(SAY_DEATHWING_INTRO_3);
+                            events.ScheduleEvent(EVENT_DEATHWING_INTRO_4, 14000);
+                            break;
+                        case EVENT_DEATHWING_INTRO_4:
+                            SpeakAsDeathwing(SAY_DEATHWING_INTRO_4);
+                            events.ScheduleEvent(EVENT_DEATHWING_INTRO_5, 13000);
+                            break;
+                        case EVENT_DEATHWING_INTRO_5:
+                            SpeakAsDeathwing(SAY_DEATHWING_INTRO_5);
+                            events.ScheduleEvent(EVENT_DEATHWING_DESPAWN, 10000);
+                            events.ScheduleEvent(EVENT_ULTRAXION_NEAR, 12000);
+                            break;
+                        case EVENT_DEATHWING_DESPAWN:
+                            if (Creature* deathwing = instance->instance->GetCreature(_sceneDeathwingGuid))
+                                deathwing->AI()->DoAction(ACTION_DEATHWING_DEPART);
+                            _sceneDeathwingGuid = ObjectGuid::Empty;
                             break;
                         case EVENT_ULTRAXION_NEAR:
                             if (Creature* Ysera = me->FindNearestCreature(NPC_YSERA_THE_AWAKENED, 50.0f))
@@ -1616,12 +1652,7 @@ class npc_dragon_soul_thrall : public CreatureScript
                             events.ScheduleEvent(EVENT_SPAWN_ULTRAXION, 5000);
                             break;
                         case EVENT_SPAWN_ULTRAXION:
-                            if (Creature* pUltraxion = me->SummonCreature(NPC_ULTRAXION, ultraxionPos[0]))
-                            {
-                                pUltraxion->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NOT_SELECTABLE);
-                                pUltraxion->SetPhaseMask(17, true);
-                                pUltraxion->CastSpell(pUltraxion, 109906);
-                            }
+                            SpawnUltraxion();
                             break;
                         case EVENT_SPAWN_SHIP:
                             instance->DoRemoveAurasDueToSpellOnPlayers(106368); // Twilight Shift
@@ -1669,6 +1700,49 @@ class npc_dragon_soul_thrall : public CreatureScript
             private:
                 InstanceScript* instance;
                 EventMap events;
+                ObjectGuid _sceneDeathwingGuid;
+
+                Creature* EnsureSceneDeathwing()
+                {
+                    if (Creature* deathwing = instance->instance->GetCreature(_sceneDeathwingGuid); deathwing && deathwing->IsAlive())
+                    {
+                        if (!deathwing->IsVisible())
+                            deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
+                        return deathwing;
+                    }
+
+                    Creature* deathwing = instance->instance->GetCreature(instance->GetGuidData(DATA_DRAGON_SOUL_EVENT));
+                    if (!deathwing || !deathwing->IsAlive())
+                        deathwing = me->SummonCreature(NPC_DEATHWING_EVENT, DeathwingEventPos);
+                    if (!deathwing)
+                        return nullptr;
+
+                    _sceneDeathwingGuid = deathwing->GetGUID();
+                    deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
+                    return deathwing;
+                }
+
+                void SpeakAsDeathwing(uint8 text)
+                {
+                    if (Creature* deathwing = EnsureSceneDeathwing())
+                        sCreatureTextMgr->SendChat(deathwing, text, nullptr, CHAT_MSG_MONSTER_YELL);
+                }
+
+                void SpawnUltraxion()
+                {
+                    if (instance->GetBossState(DATA_ULTRAXION) == DONE ||
+                        instance->instance->GetCreature(instance->GetGuidData(DATA_ULTRAXION)))
+                        return;
+
+                    if (Creature* boss = me->SummonCreature(NPC_ULTRAXION, ultraxionPos[0]))
+                    {
+                        boss->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NOT_SELECTABLE);
+                        boss->SetPhaseMask(17, true);
+                        boss->CastSpell(boss, 109906);
+                    }
+                    else
+                        events.RescheduleEvent(EVENT_SPAWN_ULTRAXION, 2000);
+                }
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -1684,18 +1758,19 @@ class npc_dragon_soul_deathwing_event : public CreatureScript
 
         struct npc_dragon_soul_deathwing_eventAI : public ScriptedAI
         {
-            npc_dragon_soul_deathwing_eventAI(Creature* creature) : ScriptedAI(creature) 
+            npc_dragon_soul_deathwing_eventAI(Creature* creature) : ScriptedAI(creature)
             {
                 me->SetWalk(false);
                 me->SetSpeed(MOVE_FLIGHT, 5, true);
-                me->SetVisible(true);
+                me->SetVisibilityDistanceOverride(VisibilityDistanceType::Large);
                 me->setActive(true);
             }
 
             void Reset() override
             {
                 events.Reset();
-                events.ScheduleEvent(EVENT_DEATHWING_OOC_VISUAL, 5000);
+                me->GetMotionMaster()->MoveIdle();
+                me->SetVisible(false);
             }
 
             void DoAction(int32 action) override
@@ -1704,124 +1779,48 @@ class npc_dragon_soul_deathwing_event : public CreatureScript
                 {
                     case ACTION_DEATHWING_INTRO:
                         events.Reset();
-                        me->GetMotionMaster()->Clear();
-                        me->GetMotionMaster()->MovePoint(POINT_EVENT_1, DeathwingEventPos);
+                        me->GetMotionMaster()->MoveIdle();
+                        me->SetCanFly(true);
+                        me->SetDisableGravity(true);
+                        me->SetAnimTier(AnimTier::Fly);
+                        me->SetPhaseMask(1, true);
+                        me->NearTeleportTo(DeathwingEventPos.GetPositionX(), DeathwingEventPos.GetPositionY(),
+                            DeathwingEventPos.GetPositionZ(), DeathwingEventPos.GetOrientation());
+                        me->SetVisible(true);
                         break;
                     case ACTION_DEATHWING_RESET:
                         Reset();
-                        me->SetVisible(true);
+                        break;
+                    case ACTION_DEATHWING_DEPART:
+                        me->GetMotionMaster()->MovePoint(POINT_LAST, DeathwingDespawnPos);
+                        events.RescheduleEvent(EVENT_DEATHWING_HIDE, 12000);
                         break;
                 }
             }
 
             void MovementInform(uint32 type, uint32 pointId) override
             {
-                if (type != POINT_MOTION_TYPE)
-                    return;
-
-                switch (pointId)
-                {
-                    case POINT_OOC_1:
-                        me->SetFacingTo(me->GetAngle(&customPos[5]));
-                        events.ScheduleEvent(EVENT_DEATHWING_OOC_CAST_1, 5000);
-                        break;
-                    case POINT_OOC_2:
-                        me->SetFacingTo(me->GetAngle(&customPos[5]));
-                        events.ScheduleEvent(EVENT_DEATHWING_OOC_CAST_2, 5000);
-                        break;
-                    case POINT_OOC_3:
-                        me->SetFacingTo(me->GetAngle(&customPos[5]));
-                        events.ScheduleEvent(EVENT_DEATHWING_OOC_CAST_3, 5000);
-                        break;
-                    case POINT_EVENT_1:
-                        if (InstanceScript* instance = me->GetInstanceScript())
-                            if (instance->GetData(DATA_ULTRAXION_TRASH)==IN_PROGRESS)
-                                events.ScheduleEvent(EVENT_DEATHWING_INTRO_1, 1000);
-                            else if (instance->GetData(DATA_ULTRAXION_TRASH)==DONE)
-                                events.ScheduleEvent(EVENT_DEATHWING_INTRO_3, 1000);
-                        break;
-                    case POINT_LAST:
-                        me->SetVisible(false);
-                        break;
-                    default:
-                        break;
-                }
+                if (type == POINT_MOTION_TYPE && pointId == POINT_LAST)
+                    FinishDeparture();
             }
 
             void UpdateAI(uint32 diff) override
             {
                 events.Update(diff);
-
-                if (uint32 eventId = events.ExecuteEvent())
-                {
-                    switch (eventId)
-                    {
-                        case EVENT_DEATHWING_OOC_VISUAL:
-                            switch (urand(1, 3))
-                            {
-                                case POINT_OOC_1:
-                                    me->GetMotionMaster()->MovePoint(POINT_OOC_1, DeathwingOOCVisual[POINT_OOC_1 - 1]);
-                                    break;
-                                case POINT_OOC_2:
-                                    me->GetMotionMaster()->MovePoint(POINT_OOC_2, DeathwingOOCVisual[POINT_OOC_2 - 1]);
-                                    break;
-                                case POINT_OOC_3:
-                                    me->GetMotionMaster()->MovePoint(POINT_OOC_3, DeathwingOOCVisual[POINT_OOC_3 - 1]);
-                                    break;
-                            }
-                            break;
-                        case EVENT_DEATHWING_OOC_CAST_1:
-                            DoCastAOE(SPELL_MOLTEN_METEOR);
-                            events.ScheduleEvent(EVENT_DEATHWING_OOC_RESET, 5000);
-                            break;
-                        case EVENT_DEATHWING_OOC_CAST_2:
-                            DoCastAOE(SPELL_MOLTEN_METEOR);
-                            events.ScheduleEvent(EVENT_DEATHWING_OOC_RESET, 5000);
-                            break;
-                        case EVENT_DEATHWING_OOC_CAST_3:
-                            DoCastAOE(SPELL_MOLTEN_METEOR);
-                            events.ScheduleEvent(EVENT_DEATHWING_OOC_RESET, 5000);
-                            break;
-                        case EVENT_DEATHWING_OOC_RESET:
-                            Reset();
-                            break;
-                        case EVENT_DEATHWING_INTRO_1:
-                            Talk(SAY_DEATHWING_INTRO_1);
-                            me->SetFacingTo(3.195251f);
-                            events.ScheduleEvent(EVENT_DEATHWING_INTRO_2, 11000);
-                            break;
-                        case EVENT_DEATHWING_INTRO_2:
-                            Talk(SAY_DEATHWING_INTRO_2);
-                            if (Creature* Thrall = me->FindNearestCreature(NPC_THRALL_1, 150.0f))
-                                Thrall->AI()->DoAction(ACTION_ALEXSTRASZA);
-                            events.ScheduleEvent(EVENT_DEATHWING_OOC_RESET, 10000);
-                            break;
-                        case EVENT_DEATHWING_INTRO_3:
-                            Talk(SAY_DEATHWING_INTRO_3);
-                            me->SetFacingTo(3.195251f);
-                            events.ScheduleEvent(EVENT_DEATHWING_INTRO_4, 14000);
-                            break;
-                        case EVENT_DEATHWING_INTRO_4:
-                            Talk(SAY_DEATHWING_INTRO_4);
-                            events.ScheduleEvent(EVENT_DEATHWING_INTRO_5, 13000);
-                            break;
-                        case EVENT_DEATHWING_INTRO_5:
-                            me->AI()->Talk(SAY_DEATHWING_INTRO_5);
-                            if (Creature* Thrall = me->FindNearestCreature(NPC_THRALL_1, 150.0f))
-                                Thrall->AI()->DoAction(ACTION_START_ULTRAXION);
-                            events.ScheduleEvent(EVENT_DEATHWING_DESPAWN, 10000);
-                            break;
-                        case EVENT_DEATHWING_DESPAWN:
-                            me->GetMotionMaster()->MovePoint(POINT_LAST, DeathwingDespawnPos);
-                            break;
-                        default:
-                            break;
-                    }
-                }
+                if (events.ExecuteEvent() == EVENT_DEATHWING_HIDE)
+                    FinishDeparture();
             }
 
         private:
             EventMap events;
+
+            void FinishDeparture()
+            {
+                events.Reset();
+                me->SetVisible(false);
+                if (me->ToTempSummon())
+                    me->DespawnOrUnsummon();
+            }
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -1865,8 +1864,6 @@ class npc_dragon_soul_twilight_assaulter : public CreatureScript
                     return;
 
                 events.Reset();
-                me->SetCanFly(true);
-                me->SetDisableGravity(true);
 
                 instance = me->GetInstanceScript();
                 if (!instance)
@@ -1887,6 +1884,19 @@ class npc_dragon_soul_twilight_assaulter : public CreatureScript
                 horizontal = false;
                 lane = 0;
 
+                if (_soloTargetGuid && instance->GetData(DATA_ULTRAXION_TRASH) == SPECIAL)
+                {
+                    if (_soloDescending)
+                        LandSoloAssaulter(true);
+                    else
+                        PrepareSoloGroundAssault();
+                    return;
+                }
+
+                _soloTargetGuid = ObjectGuid::Empty;
+                _soloDescending = false;
+                me->SetCanFly(true);
+                me->SetDisableGravity(true);
                 events.ScheduleEvent(EVENT_ASSAULTER_VISUAL, urand(30000, 60000));
                 me->CastSpell(me, SPELL_TEMPERAMENT);
             }
@@ -1915,6 +1925,7 @@ class npc_dragon_soul_twilight_assaulter : public CreatureScript
                 wasChanneling = false;
 
                 events.CancelEvent(EVENT_ASSAULTER_VISUAL);
+                events.CancelEvent(EVENT_SOLO_ASSAULTER_ENGAGE);
                 events.ScheduleEvent(EVENT_ASSAULTER_BREATH, urand(20000, 30000));
             }
 
@@ -1936,7 +1947,14 @@ class npc_dragon_soul_twilight_assaulter : public CreatureScript
 
             void MovementInform(uint32 type, uint32 pointId) override
             {
-                if (type != POINT_MOTION_TYPE || pointId != POINT_ASSAULTER)
+                if (type != POINT_MOTION_TYPE)
+                    return;
+                if (pointId == POINT_SOLO_ASSAULTER_LAND)
+                {
+                    LandSoloAssaulter(false);
+                    return;
+                }
+                if (pointId != POINT_ASSAULTER)
                     return;
                 if (!wasAssaulting || wasChanneling)
                     return;
@@ -1953,6 +1971,20 @@ class npc_dragon_soul_twilight_assaulter : public CreatureScript
                 if (action == ACTION_START_ASSAULT)
                 {
                     events.CancelEvent(EVENT_ASSAULTER_VISUAL);
+
+                    Map const* map = me->GetMap();
+                    if ((map->GetDifficulty() == RAID_DIFFICULTY_10MAN_NORMAL ||
+                         map->GetDifficulty() == RAID_DIFFICULTY_10MAN_HEROIC) &&
+                        map->GetPlayersCountExceptGMs() == 1)
+                    {
+                        for (auto const& reference : map->GetPlayers())
+                            if (Player* player = reference.GetSource(); player && player->IsAlive() && !player->IsGameMaster())
+                            {
+                                StartSoloGroundAssault(*player);
+                                break;
+                            }
+                        return;
+                    }
 
                     std::optional<Position> assaultPos;
                     float angle = customPos[5].GetAngle(me);
@@ -1975,6 +2007,14 @@ class npc_dragon_soul_twilight_assaulter : public CreatureScript
                 }
                 else if (action == ACTION_STOP_ASSAULT)
                 {
+                    _soloTargetGuid = ObjectGuid::Empty;
+                    events.CancelEvent(EVENT_SOLO_ASSAULTER_ENGAGE);
+                    events.CancelEvent(EVENT_SOLO_ASSAULTER_LAND);
+                    if (_soloDescending)
+                    {
+                        _soloDescending = false;
+                        me->GetMotionMaster()->MoveIdle();
+                    }
                     wasActivated = false;
                     if (wasAssaulting)
                     {
@@ -2025,6 +2065,18 @@ class npc_dragon_soul_twilight_assaulter : public CreatureScript
                             DoCastVictim(SPELL_TWILIGHT_BREATH);
                         events.ScheduleEvent(EVENT_ASSAULTER_BREATH, urand(20000, 30000));
                         break;
+                    case EVENT_SOLO_ASSAULTER_ENGAGE:
+                        if (Player* player = ObjectAccessor::GetPlayer(*me, _soloTargetGuid); player && player->IsAlive())
+                        {
+                            if (!me->IsInEvadeMode())
+                                AttackStart(player);
+                            if (!me->GetVictim())
+                                events.ScheduleEvent(EVENT_SOLO_ASSAULTER_ENGAGE, 1000);
+                        }
+                        break;
+                    case EVENT_SOLO_ASSAULTER_LAND:
+                        LandSoloAssaulter(true);
+                        break;
                     default:
                         break;
                 }
@@ -2041,6 +2093,64 @@ class npc_dragon_soul_twilight_assaulter : public CreatureScript
             uint8 lane;
             Position assaultPos;
             ObjectGuid stalkerGUID;
+            ObjectGuid _soloTargetGuid;
+            Position _soloLanding;
+            bool _soloDescending = false;
+
+            void StartSoloGroundAssault(Player& target)
+            {
+                Position const& summit = customPos[5];
+                float const side = urand(0, 1) ? 1.0f : -1.0f;
+                _soloLanding.Relocate(summit.GetPositionX() + 10.0f, summit.GetPositionY() + side * 9.0f, summit.GetPositionZ());
+                target.UpdateGroundPositionZ(_soloLanding.GetPositionX(), _soloLanding.GetPositionY(), _soloLanding.m_positionZ);
+                _soloLanding.SetOrientation(_soloLanding.GetAngle(&target));
+                Position approach{summit.GetPositionX() + 42.0f, summit.GetPositionY() + side * 20.0f, summit.GetPositionZ() + 26.0f};
+                approach.SetOrientation(approach.GetAngle(&_soloLanding));
+                _soloTargetGuid = target.GetGUID();
+                wasActivated = true;
+                _soloDescending = true;
+                me->GetMotionMaster()->MoveIdle();
+                me->InterruptNonMeleeSpells(true);
+                me->SetReactState(REACT_PASSIVE);
+                me->SetCanFly(true);
+                me->SetDisableGravity(true);
+                me->SetAnimTier(AnimTier::Fly);
+                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NON_ATTACKABLE);
+                me->NearTeleportTo(approach.GetPositionX(), approach.GetPositionY(), approach.GetPositionZ(), approach.GetOrientation());
+                me->SetHomePosition(_soloLanding);
+                me->GetMotionMaster()->MovePoint(POINT_SOLO_ASSAULTER_LAND, _soloLanding, false);
+                events.ScheduleEvent(EVENT_SOLO_ASSAULTER_LAND, 12000);
+            }
+
+            void LandSoloAssaulter(bool relocate)
+            {
+                if (!_soloDescending)
+                    return;
+
+                _soloDescending = false;
+                events.CancelEvent(EVENT_SOLO_ASSAULTER_LAND);
+                if (relocate)
+                {
+                    me->GetMotionMaster()->MoveIdle();
+                    me->NearTeleportTo(_soloLanding.GetPositionX(), _soloLanding.GetPositionY(), _soloLanding.GetPositionZ(),
+                        _soloLanding.GetOrientation());
+                }
+                PrepareSoloGroundAssault();
+            }
+
+            void PrepareSoloGroundAssault()
+            {
+                // Temperament and the airborne channel require a taunt in the raid version.
+                me->InterruptNonMeleeSpells(true);
+                me->RemoveAurasDueToSpell(SPELL_TEMPERAMENT);
+                me->SetCanFly(false);
+                me->SetDisableGravity(false);
+                me->SetHover(false);
+                me->SetAnimTier(AnimTier::Ground);
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+                me->SetReactState(REACT_AGGRESSIVE);
+                events.ScheduleEvent(EVENT_SOLO_ASSAULTER_ENGAGE, 1000);
+            }
         };
 
         CreatureAI* GetAI(Creature* creature) const override

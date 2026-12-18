@@ -61,6 +61,8 @@ namespace
     };
 
     constexpr std::array<uint32, 2> WyrmrestDefenderEntries = { NPC_WYRMREST_DEFENDER, NPC_WYRMREST_DEFENDER_2 };
+    constexpr uint8 SoloUltraxionDrakes = 4;
+    constexpr uint32 SoloUltraxionDrakeInterval = 6000;
 
     bool IsWyrmrestOpeningTrash(uint32 entry)
     {
@@ -296,9 +298,9 @@ class instance_dragon_soul : public InstanceMapScript
                             creature->Respawn();
                         break;
                     case NPC_DEATHWING_EVENT:
-                        uiDeathwingEvent = creature->GetGUID();
-                        if (GetData(DATA_ULTRAXION_TRASH) == DONE)
-                            creature->DespawnOrUnsummon();
+                        // A late grid load must not replace the actor already on stage.
+                        if (Creature* actor = instance->GetCreature(uiDeathwingEvent); !actor || !actor->IsVisible())
+                            uiDeathwingEvent = creature->GetGUID();
                         break;
                     case NPC_THRALL_1:
                         uiThrallEvent = creature->GetGUID();
@@ -309,7 +311,8 @@ class instance_dragon_soul : public InstanceMapScript
                             creature->SummonCreature(NPC_SKY_CAPTAIN_SWAYZE, customPos[1], TEMPSUMMON_MANUAL_DESPAWN, 0ms);
                             creature->SummonCreature(NPC_KAANU_REEVS, customPos[2], TEMPSUMMON_MANUAL_DESPAWN, 0ms);
                         }
-                        else if (GetBossState(DATA_HAGARA) == DONE)
+                        else if (GetBossState(DATA_HAGARA) == DONE &&
+                            (uiUltraxionTrash == NOT_STARTED || uiUltraxionTrash == FAIL))
                             creature->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
                         break;
                     case NPC_TWILIGHT_ASSAULTER_STALKER:
@@ -446,6 +449,10 @@ class instance_dragon_soul : public InstanceMapScript
                     case NPC_LORD_AFRASASTRASZ:
                         if (_commanderGuid == creature->GetGUID())
                             _commanderGuid = ObjectGuid::Empty;
+                        break;
+                    case NPC_DEATHWING_EVENT:
+                        if (uiDeathwingEvent == creature->GetGUID())
+                            uiDeathwingEvent = ObjectGuid::Empty;
                         break;
                     case NPC_ULTRAXION:
                         uiUltraxionGUID = ObjectGuid::Empty;
@@ -740,16 +747,25 @@ class instance_dragon_soul : public InstanceMapScript
                         switch (data)
                         {
                         case IN_PROGRESS:
+                            uiDragonsCount = 0;
+                            _soloDrakesActivated = 0;
+                            _soloUltraxionGauntlet = (instance->GetDifficulty() == RAID_DIFFICULTY_10MAN_NORMAL ||
+                                instance->GetDifficulty() == RAID_DIFFICULTY_10MAN_HEROIC) && instance->GetPlayersCountExceptGMs() == 1;
                             for (std::vector<ObjectGuid>::const_iterator itr = assaultersGUIDs.begin(); itr != assaultersGUIDs.end(); ++itr)
                                 if (Creature* assaulter = instance->GetCreature(*itr))
                                 {
-                                    assaulter->SetPhaseMask(1, true);
-                                    assaulter->CastSpell(assaulter, SPELL_TWILIGHT_SPAWN);
+                                    if (_soloUltraxionGauntlet)
+                                        assaulter->SetPhaseMask(256, true);
+                                    else
+                                    {
+                                        assaulter->SetPhaseMask(1, true);
+                                        assaulter->CastSpell(assaulter, SPELL_TWILIGHT_SPAWN);
+                                    }
                                 }
                             break;
                         case SPECIAL:
                             for (std::vector<ObjectGuid>::const_iterator itr = assaultersGUIDs.begin(); itr != assaultersGUIDs.end(); ++itr)
-                                if (Creature* assaulter = instance->GetCreature(*itr))
+                                if (Creature* assaulter = instance->GetCreature(*itr); assaulter && !_soloUltraxionGauntlet)
                                     assaulter->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
                             if (!teleportGUIDs.empty())
                                 for (std::vector<ObjectGuid>::const_iterator itr = teleportGUIDs.begin(); itr != teleportGUIDs.end(); ++itr)
@@ -757,11 +773,15 @@ class instance_dragon_soul : public InstanceMapScript
                                         DeactivatePortal(pTeleports);
                             break;
                         case FAIL:
+                            uiDragonsCount = 0;
+                            _soloDrakesActivated = 0;
                             for (std::vector<ObjectGuid>::const_iterator itr = assaultersGUIDs.begin(); itr != assaultersGUIDs.end(); ++itr)
                                 if (Creature* assaulter = instance->GetCreature(*itr))
                                 {
+                                    assaulter->AI()->DoAction(ACTION_STOP_ASSAULT);
                                     assaulter->SetCanFly(true);
                                     assaulter->SetDisableGravity(true);
+                                    assaulter->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NOT_SELECTABLE);
                                     assaulter->GetMotionMaster()->Clear(true);
                                     assaulter->Respawn(true);
                                 }
@@ -778,12 +798,10 @@ class instance_dragon_soul : public InstanceMapScript
                         }
                         break;
                     case DATA_DRAGONS_COUNT:
-                        if (++uiDragonsCount == 15)
+                        if (uiUltraxionTrash == SPECIAL && ++uiDragonsCount >= (_soloUltraxionGauntlet ? SoloUltraxionDrakes : 15))
                         {
                             if (Creature* thrall = instance->GetCreature(uiThrallEvent))
                                 thrall->AI()->DoAction(ACTION_STOP_ASSAULTERS_SPAWN);
-                            if (Creature* Deathwing = instance->GetCreature(GetGuidData(DATA_DRAGON_SOUL_EVENT)))
-                                Deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
                             for (std::vector<ObjectGuid>::const_iterator itr = assaultersGUIDs.begin(); itr != assaultersGUIDs.end(); ++itr)
                                 if (Creature* assaulters = instance->GetCreature(*itr))
                                 {
@@ -792,10 +810,39 @@ class instance_dragon_soul : public InstanceMapScript
                                     assaulters->CastSpell(assaulters, SPELL_TWILIGHT_ESCAPE);
                                 }
                             SetData(DATA_ULTRAXION_TRASH, DONE);
+                            if (Creature* thrall = instance->GetCreature(uiThrallEvent))
+                                thrall->AI()->DoAction(ACTION_START_ULTRAXION);
                         }
                         break;
                     case DATA_NEXT_ASSAULTER:
                     {
+                        if (uiUltraxionTrash != SPECIAL)
+                            break;
+
+                        if (_soloUltraxionGauntlet)
+                        {
+                            if (_soloDrakesActivated >= SoloUltraxionDrakes)
+                                break;
+
+                            for (ObjectGuid const& guid : assaultersGUIDs)
+                            {
+                                Creature* drake = instance->GetCreature(guid);
+                                if (!drake || !drake->IsAlive() || drake->AI()->GetData(1))
+                                    continue;
+
+                                drake->AI()->DoAction(ACTION_START_ASSAULT);
+                                if (!drake->AI()->GetData(1))
+                                    continue;
+
+                                ++_soloDrakesActivated;
+                                drake->SetPhaseMask(1, true);
+                                drake->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
+                                drake->CastSpell(drake, SPELL_TWILIGHT_SPAWN);
+                                break;
+                            }
+                            break;
+                        }
+
                         if (Creature* thrall = instance->GetCreature(uiThrallEvent))
                         {
                             std::list<Creature*> assaulters;
@@ -847,7 +894,7 @@ class instance_dragon_soul : public InstanceMapScript
                     case DATA_ULTRAXION_TRASH:
                         return uiUltraxionTrash;
                     case DATA_NEXT_ASSAULTER:
-                        return 20000 - uiDragonsCount * 800;
+                        return _soloUltraxionGauntlet ? SoloUltraxionDrakeInterval : 20000 - uiDragonsCount * 800;
                     case DATA_IS_LFR:
                         return IsLFR();
                     case DATA_IS_FALL_OF_DEATHWING:
@@ -1446,6 +1493,8 @@ class instance_dragon_soul : public InstanceMapScript
                 uint32 uiDragonSoulEvent;
                 uint32 uiUltraxionTrash;
                 uint8 uiDragonsCount;
+                uint8 _soloDrakesActivated = 0;
+                bool _soloUltraxionGauntlet = false;
                 uint32 uiDelayedChestData;
                
                 bool isLfr;

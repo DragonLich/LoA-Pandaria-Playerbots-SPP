@@ -21,6 +21,7 @@
 #include "MiscPackets.h"
 #include "MoveSplineInit.h"
 #include "SpellAuras.h"
+#include "SpellMgr.h"
 #include "World.h"
 #include "WorldSession.h"
 #include "dragon_soul.h"
@@ -59,6 +60,7 @@ enum Spells
     SPELL_ICE_LANCE_MISSILE         = 105313,
     SPELL_ICE_LANCE_DMG             = 105316,
     SPELL_SOLO_ICE_LANCE_DAMAGE     = 170003,
+    SPELL_SOLO_ICE_LANCE_PATH       = 99490, // Frost Beam Visual
     SPELL_ICY_TOMB_AOE              = 104448,
     SPELL_ICY_TOMB_DUMMY            = 104449,
     SPELL_ICY_TOMB                  = 104451,
@@ -88,6 +90,7 @@ enum Spells
     SPELL_LIGHTNING_CONDUIT_DUMMY_1 = 105367,
     SPELL_STORM_PILLARS             = 109557,
     SPELL_STORM_PILLAR              = 109541,
+    SPELL_STORM_PILLAR_DAMAGE       = 109563,
 
     SPELL_TWILIGHT_PORTAL_VISUAL    = 95716,
     SPELL_HAGARA_LIGHTNING_AXES     = 109670,
@@ -179,6 +182,7 @@ enum Events
     EVENT_SOLO_ICE_LANCE_AIM,
     EVENT_SOLO_ICE_PROJECTILE_LAUNCH,
     EVENT_SOLO_ICE_PROJECTILE_COLLISION,
+    EVENT_SOLO_STORM_PILLAR_DETONATE,
 
     // Stormborn Myrmidon
     EVENT_SPARK,
@@ -222,7 +226,9 @@ namespace
     constexpr uint32 SoloLightningCheckInterval = 250;
     constexpr float SoloLightningTransferRange = 8.0f;
     constexpr uint32 SoloIceProjectileCheckInterval = 50;
-    constexpr uint32 SoloIceLanceInterval = 12000;
+    constexpr uint32 SoloIceLanceInterval = 10000;
+    constexpr uint32 SoloStormPillarWindup = 3000;
+    constexpr float SoloStormPillarFallbackRadius = 5.0f;
     constexpr float SoloIcicleArenaRadius = 50.0f;
     constexpr float SoloIceProjectileHeight = 124.6f;
     constexpr float SoloIceLanceOvershoot = 8.0f;
@@ -634,7 +640,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
 
                 events.Update(diff);
 
-                // A projectile keeps moving while Hagara is casting another spell.
+                // Collision checks continue while Hagara is casting an unrelated spell.
                 _soloIceProjectileEvents.Update(diff);
                 switch (_soloIceProjectileEvents.ExecuteEvent())
                 {
@@ -791,10 +797,10 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             break;
                         case EVENT_FROZEN_TEMPEST_1:
                             ClearSoloIceProjectile();
+                            events.CancelEvent(EVENT_SOLO_ICE_LANCE_AIM);
                             events.CancelEvent(EVENT_SHATTERED_ICE);
                             events.CancelEvent(EVENT_ICY_TOMB);
                             events.CancelEvent(EVENT_ICE_LANCE);
-                            events.CancelEvent(EVENT_SOLO_ICE_LANCE_AIM);
                             events.CancelEvent(EVENT_FOCUSED_ASSAULT);
                             me->SetReactState(REACT_PASSIVE);
                             me->AttackStop();                            
@@ -895,10 +901,10 @@ class boss_hagara_the_stormbinder: public CreatureScript
                             break;
                         case EVENT_ELECTRICAL_STORM_1:
                             ClearSoloIceProjectile();
+                            events.CancelEvent(EVENT_SOLO_ICE_LANCE_AIM);
                             events.CancelEvent(EVENT_SHATTERED_ICE);
                             events.CancelEvent(EVENT_ICY_TOMB);
                             events.CancelEvent(EVENT_ICE_LANCE);
-                            events.CancelEvent(EVENT_SOLO_ICE_LANCE_AIM);
                             events.CancelEvent(EVENT_FOCUSED_ASSAULT);
                             me->SetReactState(REACT_PASSIVE);
                             me->AttackStop();                            
@@ -958,12 +964,15 @@ class boss_hagara_the_stormbinder: public CreatureScript
                         case EVENT_STORM_PILLARS:
                             if (_soloPlayerGuid)
                             {
-                                if (Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid); player && player->IsAlive() && !player->IsGameMaster())
-                                    DoCast(player, SPELL_STORM_PILLAR, true);
+                                if (Player* player = GetSoloCombatPlayer())
+                                    StartSoloStormPillar(*player);
                             }
                             else if (SelectTarget(SELECT_TARGET_RANDOM, 0, 0.0f, true))
                                 DoCastAOE(SPELL_STORM_PILLARS, true);
                             events.ScheduleEvent(EVENT_STORM_PILLARS, urand(5000, 10000));
+                            break;
+                        case EVENT_SOLO_STORM_PILLAR_DETONATE:
+                            DetonateSoloStormPillar();
                             break;
                         case EVENT_END_SPECIAL_PHASE:
                             crystalCount = 0;
@@ -990,9 +999,11 @@ class boss_hagara_the_stormbinder: public CreatureScript
             ObjectGuid _soloPlayerGuid;
             std::array<ObjectGuid, 4> _soloConductors{};
             uint32 _soloChargeExpires = 0;
+            Position _soloStormPillarCenter;
             EventMap _soloIceProjectileEvents;
             IceProjectile const* _soloIceProjectile = nullptr;
             ObjectGuid _soloIceProjectileGuid;
+            ObjectGuid _soloIceLancePathEnd;
             Position _soloIceProjectileEnd;
             Position _soloIceProjectilePrevious;
 
@@ -1075,6 +1086,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
             void ClearSoloLightning()
             {
                 events.CancelEvent(EVENT_SOLO_LIGHTNING_CHARGE);
+                events.CancelEvent(EVENT_SOLO_STORM_PILLAR_DETONATE);
                 if (_soloChargeExpires)
                     if (Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid))
                         player->RemoveAurasDueToSpell(SPELL_LIGHTNING_ROD_2, me->GetGUID());
@@ -1087,6 +1099,27 @@ class boss_hagara_the_stormbinder: public CreatureScript
             {
                 Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid);
                 return player && player->IsAlive() && !player->IsGameMaster() ? player : nullptr;
+            }
+
+            void StartSoloStormPillar(Player& player)
+            {
+                _soloStormPillarCenter = player.GetPosition();
+                DoCast(&player, SPELL_STORM_PILLAR, true);
+                events.ScheduleEvent(EVENT_SOLO_STORM_PILLAR_DETONATE, SoloStormPillarWindup);
+            }
+
+            void DetonateSoloStormPillar()
+            {
+                Player* player = GetSoloCombatPlayer();
+                if (phase != 10 || !player)
+                    return;
+
+                SpellInfo const* strike = sSpellMgr->GetSpellInfo(SPELL_STORM_PILLAR_DAMAGE, GetDifficulty());
+                float const spellRadius = strike ? strike->Effects[EFFECT_0].CalcRadius(me) : 0.0f;
+                float const radius = spellRadius > 0.0f ? spellRadius : SoloStormPillarFallbackRadius;
+                if (_soloStormPillarCenter.GetExactDist2d(player) <= radius &&
+                    std::fabs(player->GetPositionZ() - _soloStormPillarCenter.GetPositionZ()) <= 4.0f)
+                    me->Kill(player, true, strike);
             }
 
             void AimSoloIceLance(Player const& player)
@@ -1122,7 +1155,6 @@ class boss_hagara_the_stormbinder: public CreatureScript
             void StartSoloIceProjectile(Position const& start, Position const& end, IceProjectile const& projectile)
             {
                 ClearSoloIceProjectile();
-                // The projectile appears during windup and keeps its original heading.
                 uint32 const lifetime = projectile.Windup + uint32(1000.0f * start.GetExactDist2d(end) / projectile.Speed) + 500;
                 Creature* spear = me->SummonCreature(WORLD_TRIGGER, start, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(lifetime));
                 if (!spear)
@@ -1139,17 +1171,49 @@ class boss_hagara_the_stormbinder: public CreatureScript
                 visual->SetMaxDuration(lifetime);
                 visual->SetDuration(lifetime);
 
+                if (projectile.DamageSpell == SPELL_SOLO_ICE_LANCE_DAMAGE)
+                    if (Creature* guide = me->SummonCreature(WORLD_TRIGGER, end, TEMPSUMMON_TIMED_DESPAWN,
+                        Milliseconds(projectile.Windup + 500)))
+                    {
+                        guide->SetCanFly(true);
+                        guide->SetDisableGravity(true);
+                        _soloIceLancePathEnd = guide->GetGUID();
+                        spear->CastSpell(guide, SPELL_SOLO_ICE_LANCE_PATH, true);
+                        Aura* path = guide->GetAura(SPELL_SOLO_ICE_LANCE_PATH, spear->GetGUID());
+                        if (!path)
+                            path = spear->AddAura(SPELL_SOLO_ICE_LANCE_PATH, guide);
+                        if (path)
+                        {
+                            path->SetMaxDuration(projectile.Windup);
+                            path->SetDuration(projectile.Windup);
+                        }
+                    }
+
                 _soloIceProjectile = &projectile;
                 _soloIceProjectileGuid = spear->GetGUID();
                 _soloIceProjectileEnd = end;
                 _soloIceProjectileEvents.ScheduleEvent(EVENT_SOLO_ICE_PROJECTILE_LAUNCH, projectile.Windup);
             }
 
+            void ClearSoloIceLancePath()
+            {
+                if (Creature* guide = ObjectAccessor::GetCreature(*me, _soloIceLancePathEnd))
+                {
+                    guide->RemoveAurasDueToSpell(SPELL_SOLO_ICE_LANCE_PATH);
+                    guide->DespawnOrUnsummon();
+                }
+                _soloIceLancePathEnd = ObjectGuid::Empty;
+            }
+
             void LaunchSoloIceProjectile()
             {
+                ClearSoloIceLancePath();
                 Creature* spear = ObjectAccessor::GetCreature(*me, _soloIceProjectileGuid);
                 if (!_soloIceProjectile || !spear)
                     return;
+
+                if (_soloIceProjectile->DamageSpell == SPELL_SOLO_ICE_LANCE_DAMAGE)
+                    spear->InterruptNonMeleeSpells(false);
 
                 _soloIceProjectilePrevious = spear->GetPosition();
                 Movement::MoveSplineInit movement(spear);
@@ -1197,6 +1261,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
             void ClearSoloIceProjectile()
             {
                 _soloIceProjectileEvents.Reset();
+                ClearSoloIceLancePath();
                 if (Creature* spear = ObjectAccessor::GetCreature(*me, _soloIceProjectileGuid))
                     spear->DespawnOrUnsummon();
                 _soloIceProjectileGuid = ObjectGuid::Empty;
@@ -1765,14 +1830,14 @@ class npc_hagara_the_stormbinder_ice_lance : public CreatureScript
 
             void SetGUID(ObjectGuid guid, int32 type) override
             {
-                if (type != DATA_ICE_LANCE_GUID)
-                    return;
-
-                targetPlayer = guid;
-                if (Player* player = ObjectAccessor::GetPlayer(*me, guid))
-                    DoCast(player, SPELL_TARGET);
-                else
-                    me->DespawnOrUnsummon();
+                if (type == DATA_ICE_LANCE_GUID)
+                {
+                    targetPlayer = guid;
+                    if (Player* player = ObjectAccessor::FindPlayer(guid))
+                        DoCast(player, SPELL_TARGET);
+                    else
+                        me->DespawnOrUnsummon();
+                }
             }
 
             ObjectGuid GetGUID(int32 type) const override

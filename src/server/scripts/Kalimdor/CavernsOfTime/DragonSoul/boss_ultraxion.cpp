@@ -17,7 +17,14 @@
 
 #include "ScriptPCH.h"
 #include "Containers.h"
+#include "CreatureTextMgr.h"
+#include "MoveSplineInit.h"
+#include "SpellAuraEffects.h"
+#include "SpellAuras.h"
+#include "SpellMgr.h"
 #include "dragon_soul.h" 
+#include <algorithm>
+#include <cmath>
 
 // 109192 105211
 
@@ -114,6 +121,10 @@ enum Spells
 
     SPELL_LIGHTNING_COSMETIC_1              = 109406,
     SPELL_LIGHTNING_COSMETIC_2              = 105592,
+    SPELL_SOLO_WAVE_TRACK                   = 140255, // Purple Fire Cosmetic
+    SPELL_SOLO_WAVE_VISUAL                  = 64469, // Void Zone Visual
+    SPELL_SOLO_WAVE_DAMAGE                  = 105579, // Twilight Flames (damage log)
+    SPELL_SOLO_MORTAL_REND                   = 126901, // Periodic damage and healing received reduction
 };
 
 enum Events
@@ -135,6 +146,9 @@ enum Events
     EVENT_WIPE_1                = 17,
     EVENT_WIPE_2                = 18,
     EVENT_NOZDORMU_2            = 19,
+    EVENT_SOLO_HOUR_CAST        = 20,
+    EVENT_INTRO_YELL            = 21,
+    EVENT_SOLO_WAVE             = 22,
 };
 
 enum Adds
@@ -148,7 +162,34 @@ enum Adds
 enum Actions
 {
     ACTION_TWILIGHT_ERUPTION    = 1,
+    ACTION_SOLO_HOUR_RESOLVE    = 2,
 };
+
+enum UltraxionData
+{
+    DATA_SOLO_ULTRAXION = 1,
+};
+
+namespace
+{
+    constexpr uint32 SoloNormalEnrage = 480000;
+    constexpr uint32 SoloHeroicEnrage = 360000;
+    constexpr uint32 SoloHourTimeout = 10000;
+    constexpr uint32 SoloNormalWaveInterval = 35000;
+    constexpr uint32 SoloHeroicWaveInterval = 24000;
+    constexpr uint32 SoloWaveLifetime = 9000;
+    constexpr float SoloWaveLength = 42.0f;
+    constexpr float SoloWaveSpeed = 9.0f;
+    constexpr float SoloWaveDepth = 3.5f;
+    constexpr float SoloCorridorHalfWidth = 6.0f;
+    constexpr float SoloCorridorShift = 8.0f;
+    constexpr int32 SoloNormalWaveDamage = 45;
+    constexpr int32 SoloHeroicWaveDamage = 75;
+    constexpr uint32 SoloNormalRendInterval = 15000;
+    constexpr uint32 SoloHeroicRendInterval = 10000;
+    constexpr uint8 SoloMaxRendStacks = 6;
+    constexpr uint32 SoloCleanseCooldownSeconds = 35;
+}
 
 class boss_ultraxion: public CreatureScript
 {
@@ -180,6 +221,7 @@ class boss_ultraxion: public CreatureScript
             void Reset() override
             {
                 _Reset();
+                ClearSoloEncounter();
                 
                 RemoveEncounterAuras();
                 DeleteGameObjects(GO_GIFT_OF_LIFE);
@@ -189,6 +231,7 @@ class boss_ultraxion: public CreatureScript
                 me->setActive(true);
 
                 unstableCount = 0;
+                phase = 0;
 
                 me->SetHomePosition(ultraxionPos[1]);
                 me->GetMap()->SetWorldState(WORLDSTATE_MINUTES_TO_MIDNIGHT, 1);
@@ -223,6 +266,12 @@ class boss_ultraxion: public CreatureScript
             {
                 me->SetVisible(false);
 
+                Position const& destination = ultraxionPos[1];
+                me->NearTeleportTo(destination.GetPositionX() + 36.0f, destination.GetPositionY() + 5.0f,
+                    destination.GetPositionZ() + 7.0f, destination.GetOrientation());
+                me->SetCanFly(true);
+                me->SetFlying(true);
+
                 unstableCount = 0;
                 phase = 1;
 
@@ -246,17 +295,36 @@ class boss_ultraxion: public CreatureScript
                 unstableCount = 0;
                 phase = 0;
 
-                DoCastAOE(SPELL_TWILIGHT_SHIFT_AOE, true);
-                DoCastAOE(SPELL_HEROIC_WILL_AOE, true);
+                Map const* map = me->GetMap();
+                if ((GetDifficulty() == RAID_DIFFICULTY_10MAN_NORMAL || GetDifficulty() == RAID_DIFFICULTY_10MAN_HEROIC) &&
+                    map->GetPlayersCountExceptGMs() == 1)
+                    for (auto const& reference : map->GetPlayers())
+                        if (Player* player = reference.GetSource(); player && !player->IsGameMaster())
+                        {
+                            _soloPlayerGuid = player->GetGUID();
+                            player->RemoveSpellCooldown(SPELL_HEROIC_WILL, true);
+                            break;
+                        }
 
-                events.ScheduleEvent(EVENT_UNSTABLE_MONSTROSITY, 1000);
-                events.ScheduleEvent(EVENT_HOUR_OF_TWILIGHT, 45000);
-                events.ScheduleEvent(EVENT_CHECK_TARGET, 4000);
-                events.ScheduleEvent(EVENT_THRALL, 5000);
-                events.ScheduleEvent(EVENT_ALEXSTRASZA, 80000);
-                events.ScheduleEvent(EVENT_YSERA, 155000);
-                events.ScheduleEvent(EVENT_KALECGOS, 215000);
-                events.ScheduleEvent(EVENT_NOZDORMU, 5 * MINUTE * IN_MILLISECONDS);
+                DoCastAOE(SPELL_TWILIGHT_SHIFT_AOE, true);
+
+                DoCastAOE(SPELL_HEROIC_WILL_AOE, true);
+                if (_soloPlayerGuid)
+                {
+                    events.ScheduleEvent(EVENT_HOUR_OF_TWILIGHT, GetSoloEnrage());
+                    events.ScheduleEvent(EVENT_SOLO_WAVE, IsHeroic() ? 15000 : 25000);
+                }
+                else
+                {
+                    events.ScheduleEvent(EVENT_UNSTABLE_MONSTROSITY, 1000);
+                    events.ScheduleEvent(EVENT_HOUR_OF_TWILIGHT, 45000);
+                    events.ScheduleEvent(EVENT_CHECK_TARGET, 4000);
+                    events.ScheduleEvent(EVENT_THRALL, 5000);
+                    events.ScheduleEvent(EVENT_ALEXSTRASZA, 80000);
+                    events.ScheduleEvent(EVENT_YSERA, 155000);
+                    events.ScheduleEvent(EVENT_KALECGOS, 215000);
+                    events.ScheduleEvent(EVENT_NOZDORMU, 5 * MINUTE * IN_MILLISECONDS);
+                }
 
                 DoZoneInCombat();
                 instance->SetBossState(DATA_ULTRAXION, IN_PROGRESS);
@@ -264,16 +332,38 @@ class boss_ultraxion: public CreatureScript
 
             void DoAction(int32 action) override
             {
-                if (action == ACTION_TWILIGHT_ERUPTION)
+                if (action == ACTION_SOLO_HOUR_RESOLVE && _soloHourPending)
+                    ResolveSoloHour();
+                else if (action == ACTION_TWILIGHT_ERUPTION && !_soloPlayerGuid)
                 {
                     unstableCount = 7;
                     events.RescheduleEvent(EVENT_UNSTABLE_MONSTROSITY, 1000);
                 }
             }
 
+            uint32 GetData(uint32 type) const override
+            {
+                return type == DATA_SOLO_ULTRAXION && _soloPlayerGuid ? 1 : 0;
+            }
+
+            void JustSummoned(Creature* summon) override
+            {
+                if (_soloPlayerGuid && summon->GetEntry() == WORLD_TRIGGER)
+                {
+                    summons.Summon(summon);
+                    summon->SetReactState(REACT_PASSIVE);
+                    summon->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+                    summon->SetDisplayId(CreatureModel::DefaultInvisibleModel.CreatureDisplayID);
+                    return;
+                }
+
+                BossAI::JustSummoned(summon);
+            }
+
             void JustDied(Unit* /*killer*/) override
             {
                 _JustDied();
+                ClearSoloEncounter();
 
                 Talk(SAY_DEATH);
 
@@ -358,6 +448,9 @@ class boss_ultraxion: public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
+                if (_soloPlayerGuid && !UpdateSoloEncounter(diff))
+                    return;
+
                 events.Update(diff);
 
                 if (me->HasUnitState(UNIT_STATE_CASTING))
@@ -368,19 +461,35 @@ class boss_ultraxion: public CreatureScript
                     switch (eventId)
                     {
                         case EVENT_ULTRAXION_SPAWNED:
-                            Talk(SAY_INTRO_1);
                             me->SetVisible(true);
-                            events.ScheduleEvent(EVENT_MOVE, 1000);
+                            events.ScheduleEvent(EVENT_INTRO_YELL, 1000);
+                            break;
+                        case EVENT_INTRO_YELL:
+                            sCreatureTextMgr->SendChat(me, SAY_INTRO_1, nullptr, CHAT_MSG_MONSTER_YELL, LANG_UNIVERSAL, TEXT_RANGE_MAP);
+                            events.ScheduleEvent(EVENT_MOVE, 500);
                             break;
                         case EVENT_MOVE:
-                            me->GetMotionMaster()->MovePoint(2, ultraxionPos[1]);
+                            me->SetCanFly(true);
+                            me->SetFlying(true);
+                            me->GetMotionMaster()->MovePoint(2, ultraxionPos[1], false);
                             events.ScheduleEvent(EVENT_TALK_1, 7000);
                             break;
                         case EVENT_TALK_1:
+                        {
+                            Position const& destination = ultraxionPos[1];
+                            if (me->GetExactDist(destination) > 2.0f)
+                            {
+                                me->GetMotionMaster()->MoveIdle();
+                                me->NearTeleportTo(destination.GetPositionX(), destination.GetPositionY(),
+                                    destination.GetPositionZ(), destination.GetOrientation());
+                            }
+                            me->SetFlying(true);
+                            me->SetFacingTo(destination.GetOrientation());
                             DoCastAOE(SPELL_TWILIGHT_SHIFT_AOE, true);
                             Talk(SAY_ANNOUNCE);
                             events.ScheduleEvent(EVENT_TALK_2, 4000);
                             break;
+                        }
                         case EVENT_TALK_2:
                             Talk(SAY_INTRO_2);
                             events.ScheduleEvent(EVENT_END_TALK, 15000);
@@ -501,8 +610,25 @@ class boss_ultraxion: public CreatureScript
                         case EVENT_HOUR_OF_TWILIGHT:
                             Talk(SAY_TWILIGHT);
                             Talk(ANN_HOT);
+                            if (_soloPlayerGuid)
+                            {
+                                _soloHourPending = true;
+                                events.CancelEvent(EVENT_SOLO_WAVE);
+                                summons.DespawnEntry(WORLD_TRIGGER);
+                                events.ScheduleEvent(EVENT_SOLO_HOUR_CAST, 1);
+                            }
+                            else
+                            {
+                                DoCast(SPELL_HOUR_OF_TWILIGHT);
+                                events.ScheduleEvent(EVENT_HOUR_OF_TWILIGHT, 45000);
+                            }
+                            break;
+                        case EVENT_SOLO_HOUR_CAST:
+                            events.ScheduleEvent(EVENT_SOLO_HOUR_CAST, 1500);
                             DoCast(SPELL_HOUR_OF_TWILIGHT);
-                            events.ScheduleEvent(EVENT_HOUR_OF_TWILIGHT, 45000);
+                            break;
+                        case EVENT_SOLO_WAVE:
+                            StartSoloWave();
                             break;
                         default:
                             break;
@@ -518,6 +644,222 @@ class boss_ultraxion: public CreatureScript
         private:
             uint8 unstableCount;
             uint8 phase;
+            ObjectGuid _soloPlayerGuid;
+            uint32 _soloElapsed = 0;
+            uint32 _soloNextPulse = 6000;
+            bool _soloHourPending = false;
+            uint32 _soloNextRend = 10000;
+            bool _soloWaveHit = false;
+            ObjectGuid _soloWaveReference;
+            Position _soloWaveOrigin;
+            float _soloWaveAngle = 0.0f;
+            float _soloCorridorCenter = 0.0f;
+            float _soloWavePrevious = 0.0f;
+
+            uint32 GetSoloEnrage() const
+            {
+                return IsHeroic() ? SoloHeroicEnrage : SoloNormalEnrage;
+            }
+
+            void ClearSoloEncounter()
+            {
+                _soloPlayerGuid = ObjectGuid::Empty;
+                _soloElapsed = 0;
+                _soloNextPulse = 6000;
+                _soloHourPending = false;
+                _soloNextRend = IsHeroic() ? SoloHeroicRendInterval : SoloNormalRendInterval;
+                _soloWaveHit = false;
+                _soloWaveReference = ObjectGuid::Empty;
+            }
+
+            void DealSoloShadowDamage(Player* player, uint32 spellId, uint32 damage)
+            {
+                SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId, GetDifficulty());
+                if (!spell || player->IsImmunedToDamage(spell))
+                    return;
+
+                SpellNonMeleeDamage hit(me, player, spellId, spell->GetSchoolMask());
+                me->CalculateSpellDamageTaken(&hit, int32(damage), spell);
+                me->DealDamageMods(player, hit.damage, &hit.absorb);
+                me->SendSpellNonMeleeDamageLog(&hit);
+                me->DealSpellDamage(&hit, true);
+            }
+
+            Position GetSoloWavePosition(float forward, float lateral) const
+            {
+                return {
+                    _soloWaveOrigin.GetPositionX() + forward * std::cos(_soloWaveAngle) - lateral * std::sin(_soloWaveAngle),
+                    _soloWaveOrigin.GetPositionY() + forward * std::sin(_soloWaveAngle) + lateral * std::cos(_soloWaveAngle),
+                    _soloWaveOrigin.GetPositionZ() + 0.3f
+                };
+            }
+
+            bool HasSoloWaveFloor(Position const& position) const
+            {
+                float const z = me->GetMapHeight(position.GetPositionX(), position.GetPositionY(), position.GetPositionZ() + 2.0f, true, 6.0f);
+                return std::fabs(z - _soloWaveOrigin.GetPositionZ()) <= 3.0f;
+            }
+
+            float GetSoloWaveForward(Position const& position) const
+            {
+                return (position.GetPositionX() - _soloWaveOrigin.GetPositionX()) * std::cos(_soloWaveAngle) +
+                    (position.GetPositionY() - _soloWaveOrigin.GetPositionY()) * std::sin(_soloWaveAngle);
+            }
+
+            void StartSoloWave()
+            {
+                Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid);
+                if (!player || !player->IsAlive() || _soloHourPending || _soloElapsed + SoloWaveLifetime >= GetSoloEnrage())
+                    return;
+
+                // The player fights on the lip facing Ultraxion, away from the summit center.
+                _soloWaveOrigin = player->GetPosition();
+                _soloWaveAngle = _soloWaveOrigin.GetAngle(me);
+                _soloCorridorCenter = urand(0, 1) ? SoloCorridorShift : -SoloCorridorShift;
+                if (!HasSoloWaveFloor(GetSoloWavePosition(0.0f, _soloCorridorCenter)))
+                    _soloCorridorCenter = HasSoloWaveFloor(GetSoloWavePosition(0.0f, -_soloCorridorCenter)) ? -_soloCorridorCenter : 0.0f;
+
+                _soloWaveReference = ObjectGuid::Empty;
+                _soloWaveHit = false;
+                _soloWavePrevious = SoloWaveLength / 2.0f;
+
+                for (int side : {-1, 1})
+                {
+                    // Draw the edges of the safe corridor on the ledge.
+                    float const edge = _soloCorridorCenter + side * SoloCorridorHalfWidth;
+                    for (int step = -3; step <= 3; ++step)
+                    {
+                        Position const mark = GetSoloWavePosition(step * SoloWaveLength / 6.0f, edge);
+                        if ((step < -1 || step > 1) && !HasSoloWaveFloor(mark))
+                            continue;
+                        if (Creature* marker = me->SummonCreature(WORLD_TRIGGER, mark, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(SoloWaveLifetime)))
+                            marker->AddAura(SPELL_SOLO_WAVE_TRACK, marker);
+                    }
+
+                    // Adjacent circles make up a single front. All use the same path length and speed.
+                    for (uint8 lane = 0; lane < 5; ++lane)
+                    {
+                        float const lateral = edge + side * (3.0f + 6.0f * lane);
+                        Position const start = GetSoloWavePosition(SoloWaveLength / 2.0f, lateral);
+                        Creature* wave = me->SummonCreature(WORLD_TRIGGER, start, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(SoloWaveLifetime));
+                        if (!wave)
+                            continue;
+
+                        wave->SetCanFly(true);
+                        wave->SetDisableGravity(true);
+                        if (!wave->AddAura(SPELL_SOLO_WAVE_VISUAL, wave))
+                        {
+                            wave->DespawnOrUnsummon();
+                            continue;
+                        }
+
+                        Position const end = GetSoloWavePosition(-SoloWaveLength / 2.0f, lateral);
+                        Movement::MoveSplineInit movement(wave);
+                        movement.MoveTo(end.GetPositionX(), end.GetPositionY(), end.GetPositionZ(), false);
+                        movement.SetFly();
+                        movement.SetVelocity(SoloWaveSpeed);
+                        if (movement.Launch() > 0)
+                        {
+                            if (!_soloWaveReference)
+                                _soloWaveReference = wave->GetGUID();
+                        }
+                        else
+                            wave->DespawnOrUnsummon();
+                    }
+                }
+
+                events.ScheduleEvent(EVENT_SOLO_WAVE, IsHeroic() ? SoloHeroicWaveInterval : SoloNormalWaveInterval);
+            }
+
+            void CheckSoloWaves(Player* player)
+            {
+                Creature* front = ObjectAccessor::GetCreature(*me, _soloWaveReference);
+                if (!front || _soloWaveHit)
+                    return;
+
+                float const current = GetSoloWaveForward(front->GetPosition());
+                // Running past either end still crosses the front at its outermost row.
+                float const playerForward = std::clamp(GetSoloWaveForward(player->GetPosition()),
+                    -SoloWaveLength / 2.0f, SoloWaveLength / 2.0f);
+                float const lateral = (player->GetPositionY() - _soloWaveOrigin.GetPositionY()) * std::cos(_soloWaveAngle) -
+                    (player->GetPositionX() - _soloWaveOrigin.GetPositionX()) * std::sin(_soloWaveAngle);
+                if (std::fabs(lateral - _soloCorridorCenter) > SoloCorridorHalfWidth &&
+                    playerForward >= std::min(current, _soloWavePrevious) - SoloWaveDepth &&
+                    playerForward <= std::max(current, _soloWavePrevious) + SoloWaveDepth)
+                {
+                    _soloWaveHit = true;
+                    DealSoloShadowDamage(player, SPELL_SOLO_WAVE_DAMAGE,
+                        player->CountPctFromMaxHealth(IsHeroic() ? SoloHeroicWaveDamage : SoloNormalWaveDamage));
+                }
+
+                _soloWavePrevious = current;
+            }
+
+            void ApplySoloMortalRend(Player* player)
+            {
+                if (Aura* aura = player->GetAura(SPELL_SOLO_MORTAL_REND, me->GetGUID()))
+                {
+                    if (aura->GetStackAmount() < SoloMaxRendStacks)
+                        aura->SetStackAmount(aura->GetStackAmount() + 1);
+                    return;
+                }
+
+                if (Aura* aura = me->AddAura(SPELL_SOLO_MORTAL_REND, player))
+                {
+                    aura->SetMaxDuration(-1);
+                    aura->SetDuration(-1);
+                }
+            }
+
+            bool UpdateSoloEncounter(uint32 diff)
+            {
+                Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid);
+                if (!player || !player->IsAlive())
+                {
+                    EnterEvadeMode();
+                    return false;
+                }
+
+                _soloElapsed += diff;
+                if (_soloElapsed >= GetSoloEnrage() + SoloHourTimeout)
+                {
+                    DoCast(me, SPELL_TWILIGHT_ERUPTION, true);
+                    if (player->IsAlive())
+                        me->Kill(player, true, sSpellMgr->GetSpellInfo(SPELL_HOUR_OF_TWILIGHT_DMG, GetDifficulty()));
+                    return false;
+                }
+
+                if (_soloElapsed >= GetSoloEnrage())
+                    return true;
+
+                if (_soloWaveReference)
+                    CheckSoloWaves(player);
+
+                if (player->IsAlive() && _soloElapsed >= _soloNextRend)
+                {
+                    _soloNextRend = _soloElapsed + (IsHeroic() ? SoloHeroicRendInterval : SoloNormalRendInterval);
+                    ApplySoloMortalRend(player);
+                }
+
+                if (player->IsAlive() && _soloElapsed >= _soloNextPulse)
+                {
+                    uint32 const minute = _soloElapsed / (60 * IN_MILLISECONDS);
+                    uint32 const interval = IsHeroic()
+                        ? 6000u - 800u * std::min(minute, 5u)
+                        : 7000u - 600u * std::min(minute, 6u);
+                    _soloNextPulse = _soloElapsed + interval;
+                    DealSoloShadowDamage(player, SPELL_TWILIGHT_INSTABILITY_DMG, IsHeroic() ? 22000 : 14000);
+                }
+                return player->IsAlive();
+            }
+
+            void ResolveSoloHour()
+            {
+                events.CancelEvent(EVENT_SOLO_HOUR_CAST);
+                _soloHourPending = false;
+                if (Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid); player && player->IsAlive())
+                    me->Kill(player, true, sSpellMgr->GetSpellInfo(SPELL_HOUR_OF_TWILIGHT_DMG, GetDifficulty()));
+            }
 
             void DespawnCreatures(uint32 entry)
             {
@@ -544,8 +886,10 @@ class boss_ultraxion: public CreatureScript
             {
                 instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_LOOMING_DARKNESS_DUMMY);
                 instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_LOOMING_DARKNESS_DMG);
+                instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_HEROIC_WILL);
                 instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_TWILIGHT_SHIFT);
                 instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_HEROIC_WILL_AOE);
+                instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SOLO_MORTAL_REND);
                 instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_GIFT_OF_LIVE_AURA);
                 instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_ESSENCE_OF_DREAMS_AURA);
                 instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SOURCE_OF_MAGIC_AURA);
@@ -623,6 +967,53 @@ class spell_ultraxion_twilight_instability : public SpellScriptLoader
         SpellScript* GetSpellScript() const override
         {
             return new spell_ultraxion_twilight_instability_SpellScript();
+        }
+};
+
+class spell_ultraxion_solo_hour : public SpellScriptLoader
+{
+    public:
+        spell_ultraxion_solo_hour() : SpellScriptLoader("spell_ultraxion_solo_hour") { }
+
+        class spell_ultraxion_solo_hour_SpellScript : public SpellScript
+        {
+            PrepareSpellScript(spell_ultraxion_solo_hour_SpellScript);
+
+            bool Load() override
+            {
+                Creature* caster = GetCaster()->ToCreature();
+                return caster && caster->GetEntry() == NPC_ULTRAXION && caster->AI()->GetData(DATA_SOLO_ULTRAXION);
+            }
+
+            void SkipRaidTriggers(SpellEffIndex effIndex)
+            {
+                PreventDefaultEffect(effIndex);
+            }
+
+            void SkipFadingLight(SpellEffIndex effIndex)
+            {
+                PreventEffectForTarget(GetHitUnit(), effIndex);
+            }
+
+            void Resolve()
+            {
+                GetCaster()->ToCreature()->AI()->DoAction(ACTION_SOLO_HOUR_RESOLVE);
+            }
+
+            void Register() override
+            {
+                OnEffectLaunch += SpellEffectFn(spell_ultraxion_solo_hour_SpellScript::SkipRaidTriggers, EFFECT_0, SPELL_EFFECT_TRIGGER_SPELL);
+                OnEffectLaunch += SpellEffectFn(spell_ultraxion_solo_hour_SpellScript::SkipRaidTriggers, EFFECT_1, SPELL_EFFECT_TRIGGER_SPELL);
+                OnEffectLaunchTarget += SpellEffectFn(spell_ultraxion_solo_hour_SpellScript::SkipRaidTriggers, EFFECT_0, SPELL_EFFECT_TRIGGER_SPELL);
+                OnEffectLaunchTarget += SpellEffectFn(spell_ultraxion_solo_hour_SpellScript::SkipRaidTriggers, EFFECT_1, SPELL_EFFECT_TRIGGER_SPELL);
+                OnEffectLaunchTarget += SpellEffectFn(spell_ultraxion_solo_hour_SpellScript::SkipFadingLight, EFFECT_2, SPELL_EFFECT_APPLY_AURA);
+                AfterCast += SpellCastFn(spell_ultraxion_solo_hour_SpellScript::Resolve);
+            }
+        };
+
+        SpellScript* GetSpellScript() const override
+        {
+            return new spell_ultraxion_solo_hour_SpellScript();
         }
 };
 
@@ -964,6 +1355,59 @@ class spell_ultraxion_heroic_will : public SpellScriptLoader
     public:
         spell_ultraxion_heroic_will() : SpellScriptLoader("spell_ultraxion_heroic_will") { }
 
+        class spell_ultraxion_solo_cleanse_SpellScript : public SpellScript
+        {
+            PrepareSpellScript(spell_ultraxion_solo_cleanse_SpellScript);
+
+            bool Load() override
+            {
+                if (InstanceScript* instance = GetCaster()->GetInstanceScript())
+                    if (instance->GetBossState(DATA_ULTRAXION) == IN_PROGRESS)
+                        if (Creature* boss = ObjectAccessor::GetCreature(*GetCaster(), instance->GetGuidData(DATA_ULTRAXION)))
+                            return boss->AI()->GetData(DATA_SOLO_ULTRAXION) != 0;
+                return false;
+            }
+
+            SpellCastResult CheckCleanse()
+            {
+                return GetCaster()->HasAura(SPELL_SOLO_MORTAL_REND) ? SPELL_CAST_OK : SPELL_FAILED_NOTHING_TO_DISPEL;
+            }
+
+            void SkipTargetEffect(SpellEffIndex effect)
+            {
+                PreventEffectForTarget(GetHitUnit(), effect);
+            }
+
+            void SkipPhaseChange(SpellEffIndex effect)
+            {
+                PreventDefaultEffect(effect);
+            }
+
+            void Cleanse()
+            {
+                if (Player* player = GetCaster()->ToPlayer())
+                {
+                    player->RemoveAurasDueToSpell(SPELL_SOLO_MORTAL_REND);
+                    player->AddCustomCooldown(SPELL_HEROIC_WILL, Seconds(SoloCleanseCooldownSeconds));
+                }
+            }
+
+            void Register() override
+            {
+                OnCheckCast += SpellCheckCastFn(spell_ultraxion_solo_cleanse_SpellScript::CheckCleanse);
+                OnEffectLaunchTarget += SpellEffectFn(spell_ultraxion_solo_cleanse_SpellScript::SkipTargetEffect, EFFECT_0, SPELL_EFFECT_APPLY_AURA);
+                OnEffectLaunchTarget += SpellEffectFn(spell_ultraxion_solo_cleanse_SpellScript::SkipTargetEffect, EFFECT_1, SPELL_EFFECT_REMOVE_AURA);
+                OnEffectLaunch += SpellEffectFn(spell_ultraxion_solo_cleanse_SpellScript::SkipPhaseChange, EFFECT_2, SPELL_EFFECT_TRIGGER_SPELL);
+                OnEffectLaunchTarget += SpellEffectFn(spell_ultraxion_solo_cleanse_SpellScript::SkipPhaseChange, EFFECT_2, SPELL_EFFECT_TRIGGER_SPELL);
+                AfterCast += SpellCastFn(spell_ultraxion_solo_cleanse_SpellScript::Cleanse);
+            }
+        };
+
+        SpellScript* GetSpellScript() const override
+        {
+            return new spell_ultraxion_solo_cleanse_SpellScript();
+        }
+
         class spell_ultraxion_heroic_will_AuraScript : public AuraScript
         {
             PrepareAuraScript(spell_ultraxion_heroic_will_AuraScript);
@@ -973,7 +1417,17 @@ class spell_ultraxion_heroic_will : public SpellScriptLoader
                 if (GetTarget())
                     if (InstanceScript* instance = GetTarget()->GetInstanceScript())
                         if (instance->GetBossState(DATA_ULTRAXION) == IN_PROGRESS)
+                        {
+                            if (Creature* ultraxion = ObjectAccessor::GetCreature(*GetTarget(), instance->GetGuidData(DATA_ULTRAXION)))
+                                if (ultraxion->AI()->GetData(DATA_SOLO_ULTRAXION))
+                                {
+                                    if (GetTarget()->IsAlive())
+                                        GetTarget()->CastSpell(GetTarget(), SPELL_TWILIGHT_SHIFT, true);
+                                    return;
+                                }
+
                             GetTarget()->CastSpell(GetTarget(), SPELL_FADED_INTO_TWILIGHT, true);
+                        }
             }
 
             void Register() override
@@ -1059,6 +1513,7 @@ void AddSC_boss_ultraxion()
 {
     new boss_ultraxion();
     new spell_ultraxion_twilight_instability();
+    new spell_ultraxion_solo_hour();
     new spell_ultraxion_hour_of_twilight_dmg();
     new spell_ultraxion_fading_light();
     new spell_ultraxion_last_defender_of_azeroth();
