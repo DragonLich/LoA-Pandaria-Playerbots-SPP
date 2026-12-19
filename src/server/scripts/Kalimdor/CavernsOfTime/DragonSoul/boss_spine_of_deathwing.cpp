@@ -19,6 +19,8 @@
 #include "CreatureTextMgr.h"
 #include "dragon_soul.h"
 #include "Random.h"
+#include "Spell.h"
+#include <algorithm>
 
 enum ScriptedTexts
 {
@@ -27,6 +29,10 @@ enum ScriptedTexts
     SAY_DEATHWING_LEFT_ROLL         = 2,
     SAY_DEATHWING_RIGHT_ROLL        = 3,
     SAY_DEATHWING_TALK              = 4,
+    SAY_DEATHWING_INTRO             = 5,
+
+    SAY_SPINE_CAPTAIN_PLATES        = 1,
+    SAY_SPINE_CAPTAIN_FOLLOWUP      = 2,
 
     ANN_NUCLEAR_BLAST               = 0,
 };
@@ -112,6 +118,11 @@ enum Events
     EVENT_BLOOD_CORRUPTION              = 11,
     EVENT_SPAWN_LOOT                    = 12,
     EVENT_CHECK_CASTING                 = 13,
+    EVENT_SOLO_SEAL_ARMOR               = 15,
+    EVENT_SOLO_NUCLEAR_BLAST            = 16,
+    EVENT_SPINE_INTRO                   = 17,
+    EVENT_SPINE_DEATHWING_INTRO          = 18,
+    EVENT_SPINE_CAPTAIN_FOLLOWUP        = 19,
 };
 
 enum Actions
@@ -121,6 +132,7 @@ enum Actions
     ACTION_ROLL_RIGHT   = 3,
     ACTION_ROLL_NONE    = 4,
     ACTION_ABSORB_BLOOD = 5,
+    ACTION_SOLO_OPEN_TENDON = 6,
 };
 
 enum MiscData
@@ -129,6 +141,9 @@ enum MiscData
     POINT_SPAWNER   = 2,
     DATA_PLATES     = 3,
     DATA_BLAST_POS  = 4,
+    DATA_SOLO_SPINE = 5,
+    DATA_SOLO_LAST_TENTACLE = 6,
+    DATA_SOLO_OPEN_TENDON = 7,
 };
 
 enum RollStage
@@ -164,6 +179,65 @@ const Position tendonsPos[6] =
     { -13846.6f, -13604.7f, 269.174f, 1.5708f }  // right 3
 };
 
+namespace
+{
+    constexpr uint8 SoloBloodRequired = 9;
+    constexpr int32 SoloBloodPhysicalDamagePerStack = 3;
+    constexpr uint32 SoloRollCooldown = 18000;
+    constexpr uint32 SoloTendonWindow = 23000;
+    constexpr float SoloTendrilsRadius = 4.0f;
+    constexpr float SoloCorruptionCombatReach = 8.0f;
+
+    Creature* GetSoloSpineController(WorldObject const& actor)
+    {
+        Creature* controller = actor.FindNearestCreature(NPC_SPINE_OF_DEATHWING, 200.0f, true);
+        return controller && controller->AI()->GetData(DATA_SOLO_SPINE) ? controller : nullptr;
+    }
+
+    Player* GetSoloSpinePlayer(WorldObject const& actor)
+    {
+        Player* observer = nullptr;
+        for (auto const& reference : actor.GetMap()->GetPlayers())
+            if (Player* player = reference.GetSource(); player && player->IsAlive() && actor.IsWithinDistInMap(player, 200.0f))
+            {
+                if (!player->IsGameMaster())
+                    return player;
+                observer = player;
+            }
+        return observer;
+    }
+
+    bool IsSoloSpineMap(Map const* map, Creature const* captain)
+    {
+        if (map->GetDifficulty() != RAID_DIFFICULTY_10MAN_NORMAL && map->GetDifficulty() != RAID_DIFFICULTY_10MAN_HEROIC)
+            return false;
+
+        if (!captain)
+        {
+            uint32 const players = map->GetPlayersCountExceptGMs();
+            return players == 1 || (!players && map->GetPlayers().getSize() == 1);
+        }
+
+        uint32 players = 0;
+        uint32 observers = 0;
+        for (auto const& reference : map->GetPlayers())
+            if (Player* player = reference.GetSource(); player && captain->GetDistance(player) <= 100.0f)
+            {
+                if (player->IsGameMaster())
+                    ++observers;
+                else
+                    ++players;
+            }
+        return players == 1 || (!players && observers == 1);
+    }
+
+    Creature* GetSoloTendrils(Player const& player)
+    {
+        Creature* pool = player.FindNearestCreature(NPC_SPAWNER, SoloTendrilsRadius, true);
+        return pool && player.GetExactDist(pool) <= SoloTendrilsRadius ? pool : nullptr;
+    }
+}
+
 class npc_spine_of_deathwing_deathwing : public CreatureScript
 {
     public:
@@ -183,31 +257,41 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                 SetCombatMovement(false);
             }
 
+            void IsSummonedBy(Unit* summoner) override
+            {
+                if (summoner && summoner->GetEntry() == NPC_SKY_CAPTAIN_SWAYZE)
+                    _spineCaptain = summoner->GetGUID();
+            }
+
             void DoAction(int32 action) override
             {
                 switch (action)
                 {
                     case ACTION_START_BATTLE:
+                        _soloMode = IsSoloSpineMap(me->GetMap(), ObjectAccessor::GetCreature(*me, _spineCaptain));
                         events.ScheduleEvent(EVENT_CHECK_PLAYERS, 10000);
-                        //ResetBattle(false, false);
                         StartBattle();
                         break;
                     case ACTION_ROLL_LEFT:
-                        if (rollStage == ROLL_NONE) 
+                        if (!_soloMode && rollStage == ROLL_NONE)
                             rollStage = ROLL_PRE_LEFT_1;
                         break;
                     case ACTION_ROLL_RIGHT:
-                        if (rollStage == ROLL_NONE) 
+                        if (!_soloMode && rollStage == ROLL_NONE)
                             rollStage = ROLL_PRE_RIGHT_1;
                         break;
                     case ACTION_ROLL_NONE:
-                        rollStage = ROLL_NONE; 
+                        if (!_soloMode)
+                            rollStage = ROLL_NONE;
                         break;
                 }
             }
 
             void SetData(uint32 type, uint32 data) override
             {
+                if (type == DATA_SOLO_LAST_TENTACLE)
+                    _soloLastTentacle = uint8(data);
+
                 if (type == DATA_PLATES)
                 {
                     destroyedPlates = (uint8)data;
@@ -217,23 +301,19 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                         {
                             sCreatureTextMgr->SendSound(me, RAND(26347, 26348, 26349), CHAT_MSG_MONSTER_YELL, 0, TEXT_RANGE_NORMAL, TEAM_OTHER, false);
                             instance->HandleGameObject(instance->GetGuidData(DATA_BACK_PLATE_1), true);
-                            for (uint8 i = 4; i < 6; ++i)
-                                if (Creature* pCorruption = me->SummonCreature(NPC_CORRUPTION_1, corruptionPos[i]))
-                                {
-                                    pCorruption->AI()->SetData(DATA_POS, i);
-                                    DoZoneInCombat(pCorruption);
-                                }
+                            if (_soloMode)
+                                StartSoloPlate();
+                            else
+                                SpawnCorruptions(4, 6);
                         }
                         else if (destroyedPlates == 2)
                         {
                             sCreatureTextMgr->SendSound(me, RAND(26347, 26348, 26349), CHAT_MSG_MONSTER_YELL, 0, TEXT_RANGE_NORMAL, TEAM_OTHER, false);
                             instance->HandleGameObject(instance->GetGuidData(DATA_BACK_PLATE_2), true);
-                            for (uint8 i = 6; i < 8; ++i)
-                                if (Creature* pCorruption = me->SummonCreature(NPC_CORRUPTION_1, corruptionPos[i]))
-                                {
-                                    pCorruption->AI()->SetData(DATA_POS, i);
-                                    DoZoneInCombat(pCorruption);
-                                }
+                            if (_soloMode)
+                                StartSoloPlate();
+                            else
+                                SpawnCorruptions(6, 8);
                         }
                         else if (destroyedPlates == 3)
                         {
@@ -245,10 +325,20 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                 }
             }
 
+            void SetGUID(ObjectGuid guid, int32 type) override
+            {
+                if (type == DATA_SOLO_OPEN_TENDON)
+                    _soloTendon = guid;
+            }
+
             uint32 GetData(uint32 type) const override
             {
                 if (type == DATA_PLATES)
                     return (uint32)destroyedPlates;
+                if (type == DATA_SOLO_SPINE)
+                    return _soloMode;
+                if (type == DATA_SOLO_OPEN_TENDON)
+                    return IsSoloTendonOpen();
                 return 0;
             }
 
@@ -260,6 +350,7 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
+                _soloRollRecovery -= std::min(diff, _soloRollRecovery);
                 events.Update(diff);
 
                 if (uint32 eventId = events.ExecuteEvent())
@@ -316,6 +407,12 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                             break;
                         case EVENT_SUMMON_CORRUPTED_BLOOD:
                         {
+                            if (_soloMode)
+                            {
+                                SpawnSoloBlood();
+                                events.ScheduleEvent(EVENT_SUMMON_CORRUPTED_BLOOD, GetSoloBloodInterval());
+                                break;
+                            }
                             std::list<Creature*> targets;
                             me->GetCreatureListWithEntryInGrid(targets, NPC_SPAWNER, 200.0f);
                             uint32 num = 0;
@@ -335,6 +432,23 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                             Talk(SAY_DEATHWING_TALK);
                             events.ScheduleEvent(EVENT_TALK, urand(35000, 45000));
                             break;
+                        case EVENT_SPINE_INTRO:
+                            if (HasSpineIntroAudience())
+                            {
+                                SpeakAsSpineCaptain(SAY_SPINE_CAPTAIN_PLATES);
+                                events.ScheduleEvent(EVENT_SPINE_DEATHWING_INTRO, 5500);
+                            }
+                            else
+                                events.ScheduleEvent(EVENT_SPINE_INTRO, 1000);
+                            break;
+                        case EVENT_SPINE_DEATHWING_INTRO:
+                            sCreatureTextMgr->SendChat(me, SAY_DEATHWING_INTRO, nullptr, CHAT_MSG_MONSTER_YELL, LANG_UNIVERSAL, TEXT_RANGE_MAP);
+                            events.ScheduleEvent(EVENT_SPINE_CAPTAIN_FOLLOWUP, 7000);
+                            events.ScheduleEvent(EVENT_TALK, urand(35000, 45000));
+                            break;
+                        case EVENT_SPINE_CAPTAIN_FOLLOWUP:
+                            SpeakAsSpineCaptain(SAY_SPINE_CAPTAIN_FOLLOWUP);
+                            break;
                         case EVENT_CHECK_PLAYERS:
                             if (instance)
                             {
@@ -343,10 +457,16 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                                     ResetBattle();
                                 }
                                 else
+                                {
+                                    if (_soloMode)
+                                        CheckSoloPlateRecovery();
                                     events.ScheduleEvent(EVENT_CHECK_PLAYERS, 1000);
+                                }
                             }
                             break;
                         case EVENT_CHECK_ROLL:
+                            if (_soloMode)
+                                CheckSoloRollTrigger();
                             switch (rollStage)
                             {
                                 case ROLL_PRE_LEFT_1:
@@ -361,7 +481,7 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                                     break;
                                 case ROLLING_LEFT:
                                     DoRoll(1);
-                                    events.ScheduleEvent(EVENT_CHECK_ROLL, 10000);
+                                    events.ScheduleEvent(EVENT_CHECK_ROLL, _soloMode ? 500 : 10000);
                                     rollStage = ROLL_NONE;
                                     break;
                                 case ROLL_PRE_RIGHT_1:
@@ -376,11 +496,11 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                                     break;
                                 case ROLLING_RIGHT:
                                     DoRoll(2);
-                                    events.ScheduleEvent(EVENT_CHECK_ROLL, 10000);
+                                    events.ScheduleEvent(EVENT_CHECK_ROLL, _soloMode ? 500 : 10000);
                                     rollStage = ROLL_NONE;
                                     break;
                                 default:
-                                    events.ScheduleEvent(EVENT_CHECK_ROLL, 2000);
+                                    events.ScheduleEvent(EVENT_CHECK_ROLL, _soloMode ? 500 : 2000);
                                     break;
                             }
                             break;
@@ -394,17 +514,116 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
             RollStage rollStage;
             uint8 destroyedPlates;
             int8 achieve;
+            bool _soloMode = false;
+            bool _soloInTendrils = false;
+            uint32 _soloRollRecovery = 0;
+            uint8 _soloLastTentacle = 0;
+            uint8 _soloNoAmalgamationChecks = 0;
+            ObjectGuid _soloTendon;
+            ObjectGuid _spineCaptain;
+
+            bool HasSpineIntroAudience() const
+            {
+                for (auto const& reference : me->GetMap()->GetPlayers())
+                    if (Player* player = reference.GetSource(); player && player->IsAlive() && !player->GetMovie() &&
+                        me->IsWithinDistInMap(player, 200.0f) && player->GetPositionZ() <= corruptionPos[0].GetPositionZ() + 6.0f)
+                        return true;
+                return false;
+            }
+
+            void SpeakAsSpineCaptain(uint8 text) const
+            {
+                if (Creature* captain = ObjectAccessor::GetCreature(*me, _spineCaptain))
+                    sCreatureTextMgr->SendChat(captain, text, nullptr, CHAT_MSG_MONSTER_YELL, LANG_UNIVERSAL, TEXT_RANGE_MAP);
+            }
+
+            void SpawnCorruptions(uint8 first, uint8 end)
+            {
+                for (uint8 index = first; index < end; ++index)
+                    if (Creature* corruption = me->SummonCreature(NPC_CORRUPTION_1, corruptionPos[index]))
+                    {
+                        corruption->AI()->SetData(DATA_POS, index);
+                        if (_soloMode)
+                            corruption->AI()->SetData(DATA_SOLO_SPINE, 1);
+                        DoZoneInCombat(corruption);
+                    }
+            }
+
+            void StartSoloPlate()
+            {
+                DespawnCreatures(NPC_HIDEOUS_AMALGAMATION);
+                DespawnCreatures(NPC_CORRUPTION_1);
+                _soloTendon = ObjectGuid::Empty;
+                _soloNoAmalgamationChecks = 0;
+                uint8 const first = 2 + destroyedPlates * 2;
+                _soloLastTentacle = first + 1;
+                SpawnCorruptions(first, first + 2);
+            }
+
+            bool IsSoloTendonOpen() const
+            {
+                Creature* tendon = ObjectAccessor::GetCreature(*me, _soloTendon);
+                return tendon && tendon->IsAlive() && tendon->AI()->GetData(DATA_SOLO_OPEN_TENDON);
+            }
+
+            void CheckSoloPlateRecovery()
+            {
+                if (destroyedPlates >= 3 || IsSoloTendonOpen() ||
+                    me->FindNearestCreature(NPC_CORRUPTION_1, 200.0f, true) ||
+                    me->FindNearestCreature(NPC_HIDEOUS_AMALGAMATION, 200.0f, true))
+                {
+                    _soloNoAmalgamationChecks = 0;
+                    return;
+                }
+
+                // Allow the last tentacle's pool to summon its elemental before checking for recovery.
+                if (++_soloNoAmalgamationChecks >= 4)
+                {
+                    _soloNoAmalgamationChecks = 0;
+                    SpawnCorruptions(_soloLastTentacle, _soloLastTentacle + 1);
+                }
+            }
+
+            uint32 GetSoloBloodInterval() const
+            {
+                return 7000 - destroyedPlates * 1000;
+            }
+
+            void SpawnSoloBlood()
+            {
+                if (destroyedPlates >= 3)
+                    return;
+
+                std::list<Creature*> pools;
+                me->GetCreatureListWithEntryInGrid(pools, NPC_SPAWNER, 200.0f);
+                if (!pools.empty())
+                    if (Creature* add = me->SummonCreature(NPC_CORRUPTED_BLOOD, *Trinity::Containers::SelectRandomContainerElement(pools)))
+                        DoZoneInCombat(add);
+            }
+
+            void CheckSoloRollTrigger()
+            {
+                Player* player = GetSoloSpinePlayer(*me);
+                Creature* pool = player ? GetSoloTendrils(*player) : nullptr;
+                if (pool && !_soloInTendrils && !_soloRollRecovery && rollStage == ROLL_NONE)
+                    rollStage = pool->GetPositionX() < -13854.787109f ? ROLL_PRE_LEFT_1 : ROLL_PRE_RIGHT_1;
+                _soloInTendrils = pool != nullptr;
+            }
 
             void DoRoll(uint8 side /* 1 - left, 2 - right*/)
             {
+                if (_soloMode)
+                    _soloRollRecovery = SoloRollCooldown;
+
                 std::list<Player*> players;
-                AnyLivePlayerNoGmCheck check(me, 200.0f, true);
+                AnyLivePlayerNoGmCheck check(me, 200.0f, !_soloMode);
                 Trinity::PlayerListSearcher<AnyLivePlayerNoGmCheck> searcher(me, players, check);
                 me->VisitNearbyWorldObject(200.0f, searcher);
                 if (!players.empty())
                     for (std::list<Player*>::iterator itr = players.begin(); itr != players.end(); ++ itr)
                         if (Player* player = (*itr))
-                            player->CastSpell(player->GetPositionX() + ((side == 2) ? 50 : - 50), player->GetPositionY() - 100.0f, player->GetPositionZ() + 30.0f, SPELL_ROLL_CONTROL_AOE_2, true);
+                            if (!_soloMode || !GetSoloTendrils(*player))
+                                player->CastSpell(player->GetPositionX() + ((side == 2) ? 50 : - 50), player->GetPositionY() - 100.0f, player->GetPositionZ() + 30.0f, SPELL_ROLL_CONTROL_AOE_2, true);
 
                 DespawnCreatures(NPC_HIDEOUS_AMALGAMATION);
 
@@ -422,6 +641,7 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
 
             void ResetBattle(bool done = false, bool despawn = true)
             {
+                events.Reset();
                 DespawnCreatures(NPC_HIDEOUS_AMALGAMATION);
                 DespawnCreatures(NPC_CORRUPTION_1);
                 DespawnCreatures(NPC_CORRUPTION_2);
@@ -433,6 +653,8 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
 
                 if (instance)
                 {
+                    if (_soloMode)
+                        instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SEARING_PLASMA);
                     instance->SetBossState(DATA_SPINE, (done ? DONE : NOT_STARTED));
                     if (!done)
                     {
@@ -454,12 +676,7 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
 
             void StartBattle()
             {
-                for (uint8 i = 0; i < 4; ++i)
-                    if (Creature* pCorruption = me->SummonCreature(NPC_CORRUPTION_1, corruptionPos[i]))
-                    {
-                        pCorruption->AI()->SetData(DATA_POS, i);
-                        DoZoneInCombat(pCorruption);
-                    }
+                SpawnCorruptions(0, 4);
 
                 for (uint8 i = 0; i < 6; ++i)
                     if (Creature* pTendons = me->SummonCreature((((i % 2) == 1) ? NPC_BURNING_TENDONS_2 : NPC_BURNING_TENDONS_1), tendonsPos[i]))
@@ -469,10 +686,11 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
                     }
 
                 rollStage = ROLL_NONE;
-                events.ScheduleEvent(EVENT_CHECK_ROLL, 3000);
-                events.ScheduleEvent(EVENT_TALK, urand(3000, 5000));
-                events.ScheduleEvent(EVENT_SUMMON_CORRUPTED_BLOOD, 10000);
-                DoCast(me, SPELL_ROLL_CONTROL, true);
+                events.ScheduleEvent(EVENT_CHECK_ROLL, _soloMode ? 500 : 3000);
+                events.ScheduleEvent(EVENT_SPINE_INTRO, 1000);
+                events.ScheduleEvent(EVENT_SUMMON_CORRUPTED_BLOOD, _soloMode ? GetSoloBloodInterval() : 10000);
+                if (!_soloMode)
+                    DoCast(me, SPELL_ROLL_CONTROL, true);
             }
 
             void DespawnCreatures(uint32 entry)
@@ -489,6 +707,9 @@ class npc_spine_of_deathwing_deathwing : public CreatureScript
 
             bool CheckPlayers()
             {
+                if (_soloMode)
+                    return GetSoloSpinePlayer(*me) != nullptr;
+
                 Player* player = NULL;
                 AnyLivePlayerNoGmCheck check(me, 200.0f);
                 Trinity::PlayerSearcher<AnyLivePlayerNoGmCheck> searcher(me, player, check);
@@ -568,7 +789,7 @@ class npc_spine_of_deathwing_corruption : public CreatureScript
 
             void JustEngagedWith(Unit* /*who*/) override
             {
-                if (!instance->GetData(DATA_IS_LFR))
+                if (!_soloMode && !instance->GetData(DATA_IS_LFR))
                 {
                     events.ScheduleEvent(EVENT_SEARING_PLASMA, urand(1000, 8000));
                     events.ScheduleEvent(EVENT_FIERY_GRIP, urand(31000, 33000));
@@ -594,12 +815,24 @@ class npc_spine_of_deathwing_corruption : public CreatureScript
             {
                 if (type == DATA_POS)
                     pos = (uint8)data;
+                else if (type == DATA_SOLO_SPINE && data)
+                {
+                    _soloMode = true;
+                    me->SetFloatValue(UNIT_FIELD_COMBAT_REACH, std::max(me->GetCombatReach(), SoloCorruptionCombatReach));
+                    events.CancelEvent(EVENT_FIERY_GRIP);
+                    events.RescheduleEvent(EVENT_SEARING_PLASMA, urand(4500, 8500));
+                }
             }
 
             void JustDied(Unit* /*killer*/) override
             {
                 events.Reset();
-                if (!me->FindNearestCreature(NPC_CORRUPTION_1, 200.0f, true))
+                if (_soloMode)
+                {
+                    if (Creature* controller = GetSoloSpineController(*me))
+                        controller->AI()->SetData(DATA_SOLO_LAST_TENTACLE, pos);
+                }
+                else if (!me->FindNearestCreature(NPC_CORRUPTION_1, 200.0f, true))
                 {
                     uint8 i = (((pos % 2) == 1) ? pos - 1 : pos + 1);
                     if (Creature* pCorruption = me->SummonCreature(NPC_CORRUPTION_1, corruptionPos[i]))
@@ -615,7 +848,7 @@ class npc_spine_of_deathwing_corruption : public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
-                if (!UpdateVictim())
+                if (!_soloMode && !UpdateVictim())
                     return;
 
                 events.Update(diff);
@@ -629,6 +862,9 @@ class npc_spine_of_deathwing_corruption : public CreatureScript
                     {
                         case EVENT_FIERY_GRIP:
                         {
+                            if (_soloMode)
+                                break;
+
                             Unit* target = NULL;
                             target = SelectTarget(SELECT_TARGET_RANDOM, 0, 200.0f, true, -SPELL_FIERY_GRIP);
                             if (!target)
@@ -643,7 +879,13 @@ class npc_spine_of_deathwing_corruption : public CreatureScript
                             break;
                         }
                         case EVENT_SEARING_PLASMA:
-                            DoCastAOE(SPELL_SEARING_PLASMA_AOE);
+                            if (_soloMode)
+                            {
+                                if (Player* player = GetSoloSpinePlayer(*me); player && !player->HasAura(SPELL_SEARING_PLASMA))
+                                    me->CastCustomSpell(SPELL_SEARING_PLASMA, SPELLVALUE_BASE_POINT0, IsHeroic() ? 95000 : 65000, player, true);
+                            }
+                            else
+                                DoCastAOE(SPELL_SEARING_PLASMA_AOE);
                             events.ScheduleEvent(EVENT_SEARING_PLASMA, urand(15000, 20000));
                             break;
                         default:
@@ -657,7 +899,8 @@ class npc_spine_of_deathwing_corruption : public CreatureScript
             InstanceScript* instance;
             uint32 damageCounter;
             bool isGrip;
-            uint8 pos;
+            bool _soloMode = false;
+            uint8 pos = 0;
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -707,23 +950,47 @@ class npc_spine_of_deathwing_hideous_amalgamation : public CreatureScript
                         AttackStart(target);
             }
 
+            void IsSummonedBy(Unit* /*summoner*/) override
+            {
+                _soloMode = GetSoloSpineController(*me) != nullptr;
+                if (_soloMode)
+                {
+                    events.CancelEvent(EVENT_BLOOD_CORRUPTION);
+                    me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_INTERRUPT_CAST, true);
+                    me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_SILENCE, true);
+                    me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_KNOCKOUT, true);
+                    me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_STUN, true);
+                    me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_FEAR, true);
+                    me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_SILENCE, true);
+                    me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_PACIFY_SILENCE, true);
+                }
+            }
+
             void DoAction(int32 action) override
             {
-                if (action == ACTION_ABSORB_BLOOD)
+                if (action == ACTION_ABSORB_BLOOD && me->GetPower(POWER_ALTERNATE_POWER) < SoloBloodRequired)
                 {
-                    DoCast(me, SPELL_ABSORBED_BLOOD, true);
-                    if (me->GetPower(POWER_ALTERNATE_POWER) < 9)
+                    if (_soloMode)
                     {
-                        me->SetPower(POWER_ALTERNATE_POWER, me->GetPower(POWER_ALTERNATE_POWER) + 1);
-                        if (me->GetPower(POWER_ALTERNATE_POWER) == 9)
-                            DoCast(me, SPELL_SUPERHEATED_NUCLEUS, true);
+                        constexpr int32 meleeHaste = 0;
+                        me->CastCustomSpell(me, SPELL_ABSORBED_BLOOD, &SoloBloodPhysicalDamagePerStack, &meleeHaste, nullptr, true);
+                    }
+                    else
+                        DoCast(me, SPELL_ABSORBED_BLOOD, true);
+
+                    me->SetPower(POWER_ALTERNATE_POWER, me->GetPower(POWER_ALTERNATE_POWER) + 1);
+                    if (me->GetPower(POWER_ALTERNATE_POWER) == SoloBloodRequired)
+                    {
+                        if (_soloMode)
+                            me->SetFullHealth();
+                        DoCast(me, SPELL_SUPERHEATED_NUCLEUS, true);
                     }
                 }
             }
 
             void JustDied(Unit* /*killer*/) override
             {
-                if (IsHeroic())
+                if (IsHeroic() && !_soloMode)
                 {
                     if (InstanceScript* instance = me->GetInstanceScript())
                     {
@@ -766,7 +1033,7 @@ class npc_spine_of_deathwing_hideous_amalgamation : public CreatureScript
 
             void JustEngagedWith(Unit* /*who*/) override
             {
-                if (IsHeroic())
+                if (!_soloMode && IsHeroic())
                     events.ScheduleEvent(EVENT_BLOOD_CORRUPTION, urand(6000, 11000));
             }
 
@@ -774,14 +1041,23 @@ class npc_spine_of_deathwing_hideous_amalgamation : public CreatureScript
             {
                 if (me->GetHealth() <= damage)
                 {
-                    if (me->GetPower(POWER_ALTERNATE_POWER) == 9)
+                    if (me->GetPower(POWER_ALTERNATE_POWER) == SoloBloodRequired)
                     {
                         damage = 0;
                         if (!isExplode)
                         {
                             isExplode = true;
                             Talk(ANN_NUCLEAR_BLAST);
-                            DoCastAOE(SPELL_NUCLEAR_BLAST);
+                            if (_soloMode)
+                            {
+                                me->InterruptNonMeleeSpells(false);
+                                me->SetReactState(REACT_PASSIVE);
+                                me->AttackStop();
+                                me->StopMoving();
+                                events.ScheduleEvent(EVENT_SOLO_NUCLEAR_BLAST, 1);
+                            }
+                            else
+                                DoCastAOE(SPELL_NUCLEAR_BLAST);
                             me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_TAUNT, true);
                             me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_ATTACK_ME, true);
                         }
@@ -791,6 +1067,29 @@ class npc_spine_of_deathwing_hideous_amalgamation : public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
+                if (_soloMode)
+                {
+                    if (isExplode)
+                    {
+                        events.Update(diff);
+                        if (events.ExecuteEvent() == EVENT_SOLO_NUCLEAR_BLAST)
+                        {
+                            if (!me->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+                                DoCastAOE(SPELL_NUCLEAR_BLAST);
+                            if (!me->HasUnitState(UNIT_STATE_CASTING))
+                                events.ScheduleEvent(EVENT_SOLO_NUCLEAR_BLAST, 250);
+                        }
+                        return;
+                    }
+
+                    _soloAbsorbTimer -= std::min(diff, _soloAbsorbTimer);
+                    if (!_soloAbsorbTimer && me->GetPower(POWER_ALTERNATE_POWER) < SoloBloodRequired)
+                    {
+                        _soloAbsorbTimer = 250;
+                        AbsorbSoloResidue();
+                    }
+                }
+
                 if (!UpdateVictim())
                     return;
 
@@ -799,20 +1098,37 @@ class npc_spine_of_deathwing_hideous_amalgamation : public CreatureScript
                 if (me->HasUnitState(UNIT_STATE_CASTING))
                     return;
 
-                if (uint32 eventId = events.ExecuteEvent())
-                {
-                    if (eventId == EVENT_BLOOD_CORRUPTION)
-                    {
-                        DoCastAOE(SPELL_BLOOD_CORRUPTION_DEATH);
-                    }
-                }
+                if (events.ExecuteEvent() == EVENT_BLOOD_CORRUPTION)
+                    DoCastAOE(SPELL_BLOOD_CORRUPTION_DEATH);
 
                 DoMeleeAttackIfReady();
             }
 
         private:
             bool isExplode;
+            bool _soloMode = false;
+            uint32 _soloAbsorbTimer = 0;
             EventMap events;
+
+            void AbsorbSoloResidue()
+            {
+                if (me->FindNearestCreature(NPC_CORRUPTION_1, 200.0f, true))
+                    return;
+
+                std::list<Creature*> blood;
+                me->GetCreatureListWithEntryInGrid(blood, NPC_CORRUPTED_BLOOD, 5.0f);
+                for (Creature* drop : blood)
+                {
+                    if (!drop->HasAura(SPELL_RESIDUE) || me->GetExactDist(drop) > 5.0f)
+                        continue;
+
+                    drop->RemoveAura(SPELL_RESIDUE);
+                    drop->DespawnOrUnsummon();
+                    DoAction(ACTION_ABSORB_BLOOD);
+                    if (me->GetPower(POWER_ALTERNATE_POWER) == SoloBloodRequired)
+                        break;
+                }
+            }
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -933,13 +1249,28 @@ class npc_spine_of_deathwing_corrupted_blood : public CreatureScript
                         me->SetSpeed(MOVE_SWIM, 0.03f, true);
                         me->SetSpeed(MOVE_WALK, 0.03f, true);
                         me->SetSpeed(MOVE_FLIGHT, 0.03f, true);
-                        events.ScheduleEvent(EVENT_MOVE_TO_SPAWNER, 5000);
+                        if (GetSoloSpineController(*me))
+                        {
+                            _soloResidue = true;
+                            me->GetMotionMaster()->Clear();
+                            me->StopMoving();
+                            if (Aura* residue = me->GetAura(SPELL_RESIDUE))
+                            {
+                                residue->SetMaxDuration(-1);
+                                residue->SetDuration(-1);
+                            }
+                        }
+                        else
+                            events.ScheduleEvent(EVENT_MOVE_TO_SPAWNER, 5000);
                     }
                 }
             }
 
             void UpdateAI(uint32 diff) override
             {
+                if (_soloResidue)
+                    return;
+
                 UpdateVictim();
 
                 events.Update(diff);
@@ -959,6 +1290,7 @@ class npc_spine_of_deathwing_corrupted_blood : public CreatureScript
         private:
             EventMap events;
             bool isDead;
+            bool _soloResidue = false;
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -998,18 +1330,19 @@ class npc_spine_of_deathwing_burning_tendons : public CreatureScript
             void SpellHit(Unit* /*caster*/, const SpellInfo* spell) override
             {
                 if (spell->Id == SPELL_NUCLEAR_BLAST_SCRIPT && !isOpened)
-                {
-                    isOpened = true;
-                    me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
-                    DoCast(me, ((pos % 2) == 1) ? SPELL_BREACH_ARMOR_2 : SPELL_BREACH_ARMOR_1, true);
-                    DoCast(me, ((pos % 2) == 1) ? SPELL_SEAL_ARMOR_BREACH_2 : SPELL_SEAL_ARMOR_BREACH_1);
-                    events.ScheduleEvent(EVENT_CHECK_CASTING, 1000);
-                }
+                    OpenTendon();
                 else if ((spell->Id == SPELL_SEAL_ARMOR_BREACH_2 || spell->Id == SPELL_SEAL_ARMOR_BREACH_1) && isOpened)
+                    CloseTendon();
+            }
+
+            void DoAction(int32 action) override
+            {
+                if (action == ACTION_SOLO_OPEN_TENDON && !isOpened)
                 {
-                    isOpened = false;
-                    me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
-                    events.Reset();
+                    _soloWindow = true;
+                    if (Creature* controller = GetSoloSpineController(*me))
+                        controller->AI()->SetGUID(me->GetGUID(), DATA_SOLO_OPEN_TENDON);
+                    OpenTendon();
                 }
             }
 
@@ -1029,6 +1362,8 @@ class npc_spine_of_deathwing_burning_tendons : public CreatureScript
             {
                 if (type == DATA_POS)
                     return pos;
+                if (type == DATA_SOLO_OPEN_TENDON)
+                    return isOpened;
 
                 return 0;
             }
@@ -1054,7 +1389,14 @@ class npc_spine_of_deathwing_burning_tendons : public CreatureScript
 
                 if (uint32 eventId = events.ExecuteEvent())
                 {
-                    if (isOpened)
+                    if (eventId == EVENT_SOLO_SEAL_ARMOR && isOpened)
+                    {
+                        me->InterruptNonMeleeSpells(false);
+                        DoCast(me, SealSpell(), true);
+                        if (isOpened)
+                            CloseTendon();
+                    }
+                    else if (isOpened)
                     {
                         if (!me->HasUnitState(UNIT_STATE_CASTING))
                         {
@@ -1067,9 +1409,36 @@ class npc_spine_of_deathwing_burning_tendons : public CreatureScript
             }
 
         private:
-            uint8 pos;
+            uint8 pos = 0;
             bool isOpened;
+            bool _soloWindow = false;
             EventMap events;
+
+            uint32 SealSpell() const
+            {
+                return (pos % 2 == 1) ? SPELL_SEAL_ARMOR_BREACH_2 : SPELL_SEAL_ARMOR_BREACH_1;
+            }
+
+            void OpenTendon()
+            {
+                isOpened = true;
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+                DoCast(me, (pos % 2 == 1) ? SPELL_BREACH_ARMOR_2 : SPELL_BREACH_ARMOR_1, true);
+                DoCast(me, SealSpell());
+                if (_soloWindow)
+                    events.ScheduleEvent(EVENT_SOLO_SEAL_ARMOR, SoloTendonWindow);
+                else
+                    events.ScheduleEvent(EVENT_CHECK_CASTING, 1000);
+            }
+
+            void CloseTendon()
+            {
+                isOpened = false;
+                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+                events.Reset();
+                if (_soloWindow)
+                    me->SetFullHealth();
+            }
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -1202,7 +1571,26 @@ class spell_spine_of_deathwing_nuclear_blast : public SpellScriptLoader
                 if (!GetCaster())
                     return;
 
-                GetCaster()->CastSpell(GetCaster(), SPELL_NUCLEAR_BLAST_SCRIPT, true);
+                if (Creature* controller = GetSoloSpineController(*GetCaster()))
+                {
+                    if (Creature* elemental = GetCaster()->ToCreature(); elemental && !controller->AI()->GetData(DATA_SOLO_OPEN_TENDON))
+                    {
+                        uint32 const pos = elemental->AI()->GetData(DATA_BLAST_POS);
+                        if (pos && (pos - 1) / 2 == controller->AI()->GetData(DATA_PLATES))
+                        {
+                            std::list<Creature*> tendons;
+                            elemental->GetCreatureListWithEntryInGrid(tendons, pos % 2 ? NPC_BURNING_TENDONS_1 : NPC_BURNING_TENDONS_2, 20.0f);
+                            for (Creature* tendon : tendons)
+                                if (tendon->IsAlive() && tendon->AI()->GetData(DATA_POS) == pos - 1)
+                                {
+                                    tendon->AI()->DoAction(ACTION_SOLO_OPEN_TENDON);
+                                    break;
+                                }
+                        }
+                    }
+                }
+                else
+                    GetCaster()->CastSpell(GetCaster(), SPELL_NUCLEAR_BLAST_SCRIPT, true);
                 GetCaster()->Kill(GetCaster());
                 //if (Creature* pAmalgamation = GetCaster()->ToCreature())
                 //    pAmalgamation->AI()->JustDied(pAmalgamation);
@@ -1236,6 +1624,9 @@ class spell_spine_of_deathwing_absorb_blood : public SpellScriptLoader
 
                 if (Creature* pAmalgamation = GetCaster()->ToCreature())
                 {
+                    if (GetSoloSpineController(*pAmalgamation))
+                        return;
+
                     Aura* aur = NULL;
                     aur = pAmalgamation->GetAura(SPELL_ABSORBED_BLOOD);
                     if (!aur || aur->GetStackAmount() < 9)
@@ -1258,6 +1649,26 @@ class spell_spine_of_deathwing_absorb_blood : public SpellScriptLoader
         {
             return new spell_spine_of_deathwing_absorb_blood_SpellScript();
         }
+};
+
+class spell_spine_of_deathwing_solo_blood_burst : public SpellScript
+{
+    PrepareSpellScript(spell_spine_of_deathwing_solo_blood_burst);
+
+    bool Load() override
+    {
+        return GetCaster()->GetEntry() == NPC_CORRUPTED_BLOOD && GetSoloSpineController(*GetCaster());
+    }
+
+    void ReduceDamage()
+    {
+        SetHitDamage(GetHitDamage() / 4);
+    }
+
+    void Register() override
+    {
+        OnHit += SpellHitFn(spell_spine_of_deathwing_solo_blood_burst::ReduceDamage);
+    }
 };
 
 class spell_spine_of_deathwing_nuclear_blast_script : public SpellScriptLoader
@@ -1499,6 +1910,7 @@ void AddSC_spine_of_deathwing()
     new spell_spine_of_deathwing_searing_plasma_aoe();
     new spell_spine_of_deathwing_nuclear_blast();
     new spell_spine_of_deathwing_absorb_blood();
+    RegisterSpellScript(spell_spine_of_deathwing_solo_blood_burst);
     new spell_spine_of_deathwing_nuclear_blast_script();
     new spell_spine_of_deathwing_blood_corruption();
     new spell_spine_of_deathwing_roll_control();
