@@ -17,6 +17,12 @@
 
 #include "ScriptPCH.h"
 #include "MoveSplineInit.h"
+#include "SpellAuraEffects.h"
+#include "SpellAuras.h"
+#include "SpellMgr.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include "CreatureTextMgr.h"
 #include "dragon_soul.h"
 #include "boss_warmaster_blackhorn.h"
@@ -110,6 +116,11 @@ enum Spells
     SPELL_HARPOON                       = 108038,
     SPELL_RELOADING                     = 108039,
     SPELL_RIDE_VEHICLE                  = 43671, // commandos on harpoon guns and cannons
+    SPELL_SOLO_FIRE_MARKER              = 64469, // Void Zone Visual
+    SPELL_SOLO_FIRE_VISUAL              = 108049, // Cosmetic Twilight Flames
+    SPELL_SOLO_SHOCK_MARKER             = 83127, // Shockwave Stalker Visual
+    SPELL_SOLO_BREATH_MARKER            = 140255, // Purple Fire Cosmetic
+    SPELL_SOLO_BREATH_VISUAL            = 78954, // Cosmetic Twilight Breath
 };
 
 enum Adds
@@ -179,6 +190,19 @@ enum Events
     EVENT_BERSERK               = 35,
     EVENT_SIPHON_VITALITY       = 36,
     EVENT_GORIONA_MOVE          = 37,
+    EVENT_SOLO_INTRO            = 38,
+    EVENT_SOLO_SOAK             = 39,
+    EVENT_SOLO_SOAK_IMPACT      = 40,
+    EVENT_SOLO_BOMBARDMENT      = 41,
+    EVENT_SOLO_BOMBARDMENT_IMPACT = 42,
+    EVENT_SOLO_LAND             = 43,
+    EVENT_SOLO_LANDED           = 44,
+    EVENT_SOLO_TAKEOFF          = 45,
+    EVENT_SOLO_BLEED            = 46,
+    EVENT_SOLO_SHOCK            = 47,
+    EVENT_SOLO_SHOCK_IMPACT     = 48,
+    EVENT_SOLO_BREATH           = 49,
+    EVENT_SOLO_BREATH_IMPACT    = 50,
 };
 
 enum Actions
@@ -192,12 +216,74 @@ enum Actions
     ACTION_SECOND_PHASE     = 7,
     ACTION_DECK             = 8,
     ACTION_BLACKHORN_DIED   = 9,
+    ACTION_SOLO_ARRIVAL     = 10,
+    ACTION_SOLO_GORIONA     = 11,
 };
 
 enum Points
 {
     POINT_SHOCKWAVE     = 1,
 };
+
+namespace
+{
+    constexpr uint32 SoloShotWarning = 4000;
+    constexpr uint32 SoloFrontalWarning = 2700;
+    constexpr float SoloFrontalRange = 30.0f;
+    constexpr float SoloFrontalArc = float(M_PI / 2.0);
+    constexpr float SoloSoakRadius = 6.0f;
+    constexpr uint8 SoloBombardmentBands = 6;
+    constexpr uint8 SoloBombardmentHits = 3;
+    constexpr float SoloDeckHalfWidth = 15.0f;
+    constexpr std::array<float, 5> SoloBombardmentOffsets = {-12.0f, -6.0f, 0.0f, 6.0f, 12.0f};
+
+    // The sapper path runs down the length of the fighting deck.
+    float const SoloDeckDeltaX = sapperPos[1].GetPositionX() - sapperPos[0].GetPositionX();
+    float const SoloDeckDeltaY = sapperPos[1].GetPositionY() - sapperPos[0].GetPositionY();
+    float const SoloDeckLength = std::hypot(SoloDeckDeltaX, SoloDeckDeltaY);
+    float const SoloDeckForwardX = SoloDeckDeltaX / SoloDeckLength;
+    float const SoloDeckForwardY = SoloDeckDeltaY / SoloDeckLength;
+
+    Position SoloBombardmentPosition(uint8 band, float offset)
+    {
+        float const along = (band + 0.5f) * SoloDeckLength / SoloBombardmentBands;
+        return {sapperPos[0].GetPositionX() + along * SoloDeckForwardX - offset * SoloDeckForwardY,
+            sapperPos[0].GetPositionY() + along * SoloDeckForwardY + offset * SoloDeckForwardX, 151.18f};
+    }
+
+    uint8 SoloBombardmentBandMask(Position const& position)
+    {
+        float const x = position.GetPositionX() - sapperPos[0].GetPositionX();
+        float const y = position.GetPositionY() - sapperPos[0].GetPositionY();
+        float const along = x * SoloDeckForwardX + y * SoloDeckForwardY;
+        float const across = y * SoloDeckForwardX - x * SoloDeckForwardY;
+        if (along < 0.0f || along >= SoloDeckLength || std::abs(across) > SoloDeckHalfWidth)
+            return 0;
+
+        return 1u << uint8(along * SoloBombardmentBands / SoloDeckLength);
+    }
+
+    Position const SoloGorionaFlyover = {13452.0f, -12129.0f, 167.0f, 3.2f};
+    Position const SoloGorionaAir = {13419.0f, -12129.0f, 169.0f, 0.0f};
+    Position const SoloGorionaGround = {13453.0f, -12128.0f, 151.18f, 3.21f};
+
+    bool IsSoloBlackhorn(Map const* map)
+    {
+        return (map->GetDifficulty() == RAID_DIFFICULTY_10MAN_NORMAL || map->GetDifficulty() == RAID_DIFFICULTY_10MAN_HEROIC)
+            && map->GetPlayersCountExceptGMs() == 1;
+    }
+
+    void FlySoloActor(Creature* actor, Position const& destination, float speed)
+    {
+        actor->SetCanFly(true);
+        actor->SetFlying(true);
+        Movement::MoveSplineInit movement(actor);
+        movement.MoveTo(destination.GetPositionX(), destination.GetPositionY(), destination.GetPositionZ(), false);
+        movement.SetFly();
+        movement.SetVelocity(speed);
+        movement.Launch();
+    }
+}
 
 class boss_warmaster_blackhorn: public CreatureScript
 {
@@ -232,6 +318,21 @@ class boss_warmaster_blackhorn: public CreatureScript
             {
                 _Reset();
 
+                if (_soloMode)
+                {
+                    me->Dismount();
+                    me->SetFlying(false);
+                    me->SetCanFly(false);
+                }
+                _soloMode = false;
+                _soloReady = false;
+                _soloStarted = false;
+                _soloGorionaGrounded = false;
+                _soloFrontal = false;
+                _soloGorionaGuid = ObjectGuid::Empty;
+                _soloSoakGuid = ObjectGuid::Empty;
+                _soloBombardmentMask = 0;
+                me->ClearUnitState(UNIT_STATE_CANNOT_TURN);
                 me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
                 me->SetReactState(REACT_PASSIVE);
                 me->SetVisible(false);
@@ -246,6 +347,13 @@ class boss_warmaster_blackhorn: public CreatureScript
 
             void JustEngagedWith(Unit* /*who*/) override
             {
+                if (_soloMode)
+                {
+                    if (_soloReady && !_soloStarted)
+                        StartSoloFight();
+                    return;
+                }
+
                 uiWave = 0;
                 drakeDied = 0;
                 phase = 0;
@@ -255,10 +363,41 @@ class boss_warmaster_blackhorn: public CreatureScript
                 instance->SetBossState(DATA_BLACKHORN, IN_PROGRESS);
             }
 
+            void EnterEvadeMode(EvadeReason why = EVADE_REASON_OTHER) override
+            {
+                if (!_soloMode || !_soloReady)
+                {
+                    BossAI::EnterEvadeMode(why);
+                    return;
+                }
+
+                if (!_EnterEvadeMode(why))
+                    return;
+
+                me->GetMotionMaster()->Clear();
+                me->SetFullHealth();
+                Reset();
+                _soloMode = true;
+                PrepareSoloPull();
+            }
+
             void DoAction(int32 action) override
             {
-                if (action == ACTION_START_BATTLE)
+                if (action == ACTION_SOLO_ARRIVAL)
                 {
+                    if (!_soloMode)
+                        StartSoloArrival();
+                }
+                else if (action == ACTION_START_BATTLE)
+                {
+                    if (IsSoloBlackhorn(me->GetMap()))
+                    {
+                        if (!_soloMode)
+                            StartSoloArrival();
+                        events.ScheduleEvent(EVENT_SECOND_PHASE_1, 2000);
+                        return;
+                    }
+
                     Talk(SAY_AGGRO);
                     DoZoneInCombat();
                     me->SummonCreature(NPC_GORIONA, gorionaPos[0]);
@@ -358,6 +497,14 @@ class boss_warmaster_blackhorn: public CreatureScript
                 }
             }
 
+            void JustSummoned(Creature* summon) override
+            {
+                if (_soloMode && (summon->GetEntry() == WORLD_TRIGGER || summon->GetEntry() == NPC_GORIONA))
+                    summons.Summon(summon);
+                else
+                    BossAI::JustSummoned(summon);
+            }
+
             void JustDied(Unit* /*killer*/) override
             {
                 Talk(SAY_DEATH);
@@ -399,8 +546,12 @@ class boss_warmaster_blackhorn: public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
-                if (!UpdateVictim())
+                if ((!_soloMode || _soloStarted) && !UpdateVictim())
                     return;
+
+                if (_soloStarted)
+                    if (Creature* goriona = GetSoloGoriona(); goriona && goriona->GetHealth() != me->GetHealth())
+                        goriona->SetHealth(me->GetHealth());
 
                 events.Update(diff);
 
@@ -418,6 +569,69 @@ class boss_warmaster_blackhorn: public CreatureScript
                 {
                     switch (eventId)
                     {
+                        case EVENT_SOLO_INTRO:
+                            Talk(SAY_INTRO);
+                            break;
+                        case EVENT_SOLO_SOAK:
+                            PrepareSoloSoak();
+                            break;
+                        case EVENT_SOLO_SOAK_IMPACT:
+                            ResolveSoloSoak();
+                            break;
+                        case EVENT_SOLO_BOMBARDMENT:
+                            PrepareSoloBombardment();
+                            break;
+                        case EVENT_SOLO_BOMBARDMENT_IMPACT:
+                            ResolveSoloBombardment();
+                            break;
+                        case EVENT_SOLO_LAND:
+                            if (Creature* goriona = GetSoloGoriona())
+                            {
+                                _soloGorionaGrounded = true;
+                                FlySoloActor(goriona, SoloGorionaGround, 17.0f);
+                                events.ScheduleEvent(EVENT_SOLO_LANDED, 3000);
+                            }
+                            break;
+                        case EVENT_SOLO_LANDED:
+                            if (Creature* goriona = GetSoloGoriona())
+                            {
+                                if (goriona->GetExactDist(SoloGorionaGround) > 2.0f)
+                                    goriona->NearTeleportTo(SoloGorionaGround.GetPositionX(), SoloGorionaGround.GetPositionY(),
+                                        SoloGorionaGround.GetPositionZ(), SoloGorionaGround.GetOrientation());
+                                goriona->SetCanFly(false);
+                                goriona->SetFlying(false);
+                                goriona->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_NOT_SELECTABLE);
+                                events.ScheduleEvent(EVENT_SOLO_BLEED, 5000);
+                                events.ScheduleEvent(EVENT_SOLO_BREATH, 10000);
+                                events.ScheduleEvent(EVENT_SOLO_TAKEOFF, 25500);
+                            }
+                            break;
+                        case EVENT_SOLO_BLEED:
+                            ApplySoloBleed();
+                            break;
+                        case EVENT_SOLO_TAKEOFF:
+                            if (Creature* goriona = GetSoloGoriona())
+                            {
+                                _soloGorionaGrounded = false;
+                                goriona->ClearUnitState(UNIT_STATE_CANNOT_TURN);
+                                goriona->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC);
+                                FlySoloActor(goriona, SoloGorionaAir, 17.0f);
+                                events.CancelEvent(EVENT_SOLO_BREATH);
+                                events.ScheduleEvent(EVENT_SOLO_LAND, 38000);
+                            }
+                            break;
+                        case EVENT_SOLO_SHOCK:
+                            StartSoloFrontal(false);
+                            break;
+                        case EVENT_SOLO_SHOCK_IMPACT:
+                            FinishSoloFrontal(false);
+                            break;
+                        case EVENT_SOLO_BREATH:
+                            StartSoloFrontal(true);
+                            break;
+                        case EVENT_SOLO_BREATH_IMPACT:
+                            FinishSoloFrontal(true);
+                            break;
                         case EVENT_SUMMON_DRAKE:
                             if (uiWave < 3)
                             {
@@ -448,15 +662,15 @@ class boss_warmaster_blackhorn: public CreatureScript
                             break;
                         case EVENT_SECOND_PHASE_2:
                         {
-                            if (Creature* pGoriona = me->FindNearestCreature(NPC_GORIONA, 200.0f))
+                            if (Creature* target = _soloMode ? me : me->FindNearestCreature(NPC_GORIONA, 200.0f))
                             {
                                 std::list<Creature*> creatures;
                                 me->GetCreatureListWithEntryInGrid(creatures, NPC_SKYFIRE_CANNON, 200.0f);
                                 if (!creatures.empty())
                                     for (std::list<Creature*>::const_iterator itr = creatures.begin(); itr != creatures.end(); ++itr)
                                     {
-                                        (*itr)->SetFacingToObject(pGoriona);
-                                        (*itr)->CastSpell(pGoriona, SPELL_ARTILLERY_BARRAGE);
+                                        (*itr)->SetFacingToObject(target);
+                                        (*itr)->CastSpell(target, SPELL_ARTILLERY_BARRAGE);
                                     }
                             }
                             events.ScheduleEvent(EVENT_SECOND_PHASE_3, 5000);
@@ -464,12 +678,21 @@ class boss_warmaster_blackhorn: public CreatureScript
                         }
                         case EVENT_SECOND_PHASE_3:
                             Talk(SAY_EVENT_1);
-                            if (Creature* pGoriona = me->FindNearestCreature(NPC_GORIONA, 300.0f))
+                            if (_soloMode)
+                                JumpFromSoloGoriona();
+                            else if (Creature* pGoriona = me->FindNearestCreature(NPC_GORIONA, 300.0f))
                                 pGoriona->AI()->DoAction(ACTION_SECOND_PHASE);
                             events.ScheduleEvent(EVENT_SECOND_PHASE_4, 3000);
                             break;
                         case EVENT_SECOND_PHASE_4:
                         {
+                            if (_soloMode)
+                            {
+                                me->CombatStop(true);
+                                PrepareSoloPull();
+                                break;
+                            }
+
                             me->SetVisible(true);
                             me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
                             me->SetReactState(REACT_AGGRESSIVE);
@@ -535,15 +758,344 @@ class boss_warmaster_blackhorn: public CreatureScript
                     }
                 }
 
-                DoMeleeAttackIfReady();
+                if (!_soloMode || (_soloStarted && !_soloFrontal))
+                    DoMeleeAttackIfReady();
             }
 
         private:
+            bool _soloMode = false;
+            bool _soloReady = false;
+            bool _soloStarted = false;
+            bool _soloGorionaGrounded = false;
+            bool _soloFrontal = false;
+            Position _soloFrontalOrigin;
+            ObjectGuid _soloGorionaGuid;
+            ObjectGuid _soloSoakGuid;
+            uint8 _soloBombardmentMask = 0;
             uint8 uiWave;
             uint8 drakeDied;
             uint8 phase;
             ObjectGuid shockwaveTarget;
             bool clearShockwaveTarget;
+
+            Player* GetSoloPlayer() const
+            {
+                for (auto const& reference : me->GetMap()->GetPlayers())
+                    if (Player* player = reference.GetSource(); player && player->IsAlive() && !player->IsGameMaster())
+                        return player;
+                return nullptr;
+            }
+
+            Creature* GetSoloGoriona() const
+            {
+                return ObjectAccessor::GetCreature(*me, _soloGorionaGuid);
+            }
+
+            void StartSoloArrival()
+            {
+                _soloMode = true;
+                me->SetReactState(REACT_PASSIVE);
+                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC | UNIT_FLAG_NOT_SELECTABLE);
+
+                // Render the approach as a mounted NPC so the rider and drake use a single spline.
+                Position const& spawn = gorionaPos[0];
+                if (Creature* goriona = SummonSoloGoriona(spawn))
+                {
+                    goriona->SetVisible(false);
+                    me->NearTeleportTo(spawn.GetPositionX(), spawn.GetPositionY(), spawn.GetPositionZ(), spawn.GetAngle(&SoloGorionaFlyover));
+                    me->Mount(goriona->GetDisplayId());
+                    me->SetVisible(true);
+                    FlySoloActor(me, SoloGorionaFlyover, 14.0f);
+                }
+                events.ScheduleEvent(EVENT_SOLO_INTRO, 1500);
+            }
+
+            void JumpFromSoloGoriona()
+            {
+                if (Creature* goriona = GetSoloGoriona(); goriona && me->IsMounted())
+                {
+                    goriona->NearTeleportTo(me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), me->GetOrientation());
+                    goriona->SetVisible(true);
+                    FlySoloActor(goriona, SoloGorionaAir, 13.0f);
+                }
+
+                me->Dismount();
+                me->SetFlying(false);
+                me->SetCanFly(false);
+                if (me->GetExactDist(blackhornPos) > 1.0f)
+                    me->GetMotionMaster()->MoveJump(blackhornPos, 16.0f, 5.0f);
+            }
+
+            Creature* SummonSoloGoriona(Position const& spawn)
+            {
+                Creature* goriona = me->SummonCreature(NPC_GORIONA, spawn);
+                if (goriona)
+                {
+                    _soloGorionaGuid = goriona->GetGUID();
+                    goriona->AI()->DoAction(ACTION_SOLO_GORIONA);
+                    goriona->SetCanFly(true);
+                    goriona->SetFlying(true);
+                }
+                return goriona;
+            }
+
+            void PrepareSoloPull()
+            {
+                me->StopMoving();
+                me->GetMotionMaster()->MoveIdle();
+                if (me->GetExactDist(blackhornPos) > 1.0f)
+                    me->NearTeleportTo(blackhornPos.GetPositionX(), blackhornPos.GetPositionY(), blackhornPos.GetPositionZ(), blackhornPos.GetOrientation());
+                me->SetFacingTo(blackhornPos.GetOrientation());
+                _soloReady = true;
+                me->SetVisible(true);
+                me->SetReactState(REACT_DEFENSIVE);
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC | UNIT_FLAG_NOT_SELECTABLE);
+            }
+
+            void StartSoloFight()
+            {
+                me->SetReactState(REACT_AGGRESSIVE);
+                _soloStarted = true;
+                instance->SetBossState(DATA_BLACKHORN, IN_PROGRESS);
+                DoCast(me, SPELL_VENGEANCE, true);
+                Creature* goriona = GetSoloGoriona();
+                if (!goriona)
+                    goriona = SummonSoloGoriona(SoloGorionaAir);
+                if (goriona)
+                {
+                    goriona->SetMaxHealth(me->GetMaxHealth());
+                    goriona->SetHealth(me->GetHealth());
+                }
+                events.ScheduleEvent(EVENT_SOLO_SOAK, 10000);
+                events.ScheduleEvent(EVENT_SOLO_BOMBARDMENT, 19000);
+                events.ScheduleEvent(EVENT_SOLO_SHOCK, 25000);
+                events.ScheduleEvent(EVENT_SOLO_LAND, 41000);
+            }
+
+            Creature* PlaceSoloMarker(Position const& position, uint32 spell, uint32 lifetime)
+            {
+                Creature* marker = me->SummonCreature(WORLD_TRIGGER, position, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(lifetime));
+                if (!marker)
+                    return nullptr;
+
+                marker->SetReactState(REACT_PASSIVE);
+                marker->SetDisplayId(CreatureModel::DefaultInvisibleModel.CreatureDisplayID);
+                marker->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+                if (!marker->AddAura(spell, marker) && spell == SPELL_SOLO_FIRE_MARKER)
+                {
+                    marker->DespawnOrUnsummon();
+                    return nullptr;
+                }
+                return marker;
+            }
+
+            void DealSoloDamage(Creature* caster, Player* player, uint32 spellId, int32 percent)
+            {
+                SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId, GetDifficulty());
+                if (!spell || player->IsImmunedToDamage(spell))
+                    return;
+
+                SpellNonMeleeDamage hit(caster, player, spellId, spell->GetSchoolMask());
+                caster->CalculateSpellDamageTaken(&hit, player->CountPctFromMaxHealth(percent), spell);
+                caster->DealDamageMods(player, hit.damage, &hit.absorb);
+                caster->SendSpellNonMeleeDamageLog(&hit);
+                caster->DealSpellDamage(&hit, true);
+            }
+
+            void PrepareSoloSoak()
+            {
+                if (_soloGorionaGrounded || _soloFrontal || _soloSoakGuid || _soloBombardmentMask)
+                {
+                    events.ScheduleEvent(EVENT_SOLO_SOAK, 3000);
+                    return;
+                }
+
+                Player* player = GetSoloPlayer();
+                Creature* goriona = GetSoloGoriona();
+                if (player && goriona)
+                {
+                    Position location = player->GetPosition();
+                    float const x = location.GetPositionX() + (location.GetPositionX() < 13447.0f ? 8.0f : -8.0f);
+                    location.Relocate(x, location.GetPositionY(), location.GetPositionZ());
+                    if (Creature* marker = PlaceSoloMarker(location, SPELL_TWILIGHT_ONSLAUGHT_DUMMY_1, SoloShotWarning + 900))
+                    {
+                        _soloSoakGuid = marker->GetGUID();
+                        goriona->AI()->Talk(ANN_ONSLAUGHT);
+                        events.ScheduleEvent(EVENT_SOLO_SOAK_IMPACT, SoloShotWarning);
+                    }
+                }
+
+                events.ScheduleEvent(EVENT_SOLO_SOAK, 26000);
+            }
+
+            void ResolveSoloSoak()
+            {
+                Creature* marker = ObjectAccessor::GetCreature(*me, _soloSoakGuid);
+                Creature* goriona = GetSoloGoriona();
+                Player* player = GetSoloPlayer();
+                _soloSoakGuid = ObjectGuid::Empty;
+                if (!marker || !goriona || !player)
+                    return;
+
+                marker->AddAura(SPELL_SOLO_BREATH_MARKER, marker);
+                goriona->CastSpell(marker, SPELL_TWILIGHT_ONSLAUGHT_DUMMY_2, true);
+                if (marker->GetExactDist2d(player) <= SoloSoakRadius)
+                    DealSoloDamage(goriona, player, SPELL_TWILIGHT_ONSLAUGHT_DMG_1, IsHeroic() ? 30 : 20);
+                else
+                    DealSoloDamage(goriona, player, SPELL_TWILIGHT_ONSLAUGHT_DMG_1, IsHeroic() ? 85 : 65);
+            }
+
+            void PrepareSoloBombardment()
+            {
+                if (_soloGorionaGrounded || _soloFrontal || _soloSoakGuid || _soloBombardmentMask)
+                {
+                    events.ScheduleEvent(EVENT_SOLO_BOMBARDMENT, 3000);
+                    return;
+                }
+
+                events.ScheduleEvent(EVENT_SOLO_BOMBARDMENT, 18000);
+                if (!GetSoloGoriona() || !GetSoloPlayer())
+                    return;
+
+                std::array<uint8, SoloBombardmentBands> bands;
+                for (uint8 band = 0; band < bands.size(); ++band)
+                    bands[band] = band;
+
+                for (uint8 index = 0; index < SoloBombardmentHits; ++index)
+                {
+                    std::swap(bands[index], bands[urand(index, SoloBombardmentBands - 1)]);
+                    uint8 const band = bands[index];
+                    std::array<Creature*, SoloBombardmentOffsets.size()> markers{};
+                    for (std::size_t mark = 0; mark < markers.size(); ++mark)
+                    {
+                        Position const position = SoloBombardmentPosition(band, SoloBombardmentOffsets[mark]);
+                        markers[mark] = PlaceSoloMarker(position, SPELL_SOLO_FIRE_MARKER, SoloShotWarning + 900);
+                        if (!markers[mark])
+                            break;
+                    }
+
+                    if (markers.back())
+                        _soloBombardmentMask |= 1u << band;
+                    else
+                        for (Creature* marker : markers)
+                            if (marker)
+                                marker->DespawnOrUnsummon();
+                }
+
+                if (_soloBombardmentMask)
+                    events.ScheduleEvent(EVENT_SOLO_BOMBARDMENT_IMPACT, SoloShotWarning);
+            }
+
+            void ResolveSoloBombardment()
+            {
+                uint8 const mask = _soloBombardmentMask;
+                _soloBombardmentMask = 0;
+                Creature* goriona = GetSoloGoriona();
+                if (!goriona)
+                    return;
+
+                for (uint8 band = 0; band < SoloBombardmentBands; ++band)
+                {
+                    if (!(mask & (1u << band)))
+                        continue;
+
+                    for (float offset : SoloBombardmentOffsets)
+                    {
+                        Position const position = SoloBombardmentPosition(band, offset);
+                        goriona->CastSpell(position.GetPositionX(), position.GetPositionY(), position.GetPositionZ(), SPELL_SOLO_FIRE_VISUAL, true);
+                    }
+                }
+
+                if (Player* player = GetSoloPlayer())
+                    if (mask & SoloBombardmentBandMask(player->GetPosition()))
+                        DealSoloDamage(goriona, player, SPELL_TWILIGHT_FLAMES, IsHeroic() ? 75 : 55);
+            }
+
+            void ApplySoloBleed()
+            {
+                if (Creature* goriona = GetSoloGoriona())
+                    if (Player* player = GetSoloPlayer())
+                        if (SpellInfo const* strike = sSpellMgr->GetSpellInfo(SPELL_BRUTAL_STRIKE, GetDifficulty()))
+                            if (Aura* aura = goriona->AddAura(strike, 1u << EFFECT_1, player))
+                                if (AuraEffect* bleed = aura->GetEffect(EFFECT_1))
+                                {
+                                    bleed->ChangeAmount(IsHeroic() ? 41000 : 28000);
+                                    aura->SetMaxDuration(8000);
+                                    aura->SetDuration(8000);
+                                }
+            }
+
+            void StartSoloFrontal(bool breath)
+            {
+                uint32 const eventId = breath ? EVENT_SOLO_BREATH : EVENT_SOLO_SHOCK;
+                // Give each solo mechanic its own warning window.
+                if (_soloFrontal || _soloSoakGuid || _soloBombardmentMask)
+                {
+                    events.ScheduleEvent(eventId, 1200);
+                    return;
+                }
+
+                Creature* caster = breath ? GetSoloGoriona() : me;
+                Player* player = GetSoloPlayer();
+                if (!caster || !player || (breath && !_soloGorionaGrounded))
+                    return;
+
+                _soloFrontal = true;
+                _soloFrontalOrigin = caster->GetPosition();
+                _soloFrontalOrigin.SetOrientation(_soloFrontalOrigin.GetAngle(player));
+                caster->GetMotionMaster()->MoveIdle();
+                caster->SetFacingTo(_soloFrontalOrigin.GetOrientation());
+                caster->AddUnitState(UNIT_STATE_CANNOT_TURN);
+                if (!breath)
+                    Talk(SAY_SHOCKWAVE);
+
+                for (int step = 1; step <= 5; ++step)
+                {
+                    float const distance = SoloFrontalRange * step / 5.0f;
+                    for (int sign : {-1, 1})
+                    {
+                        float const angle = _soloFrontalOrigin.GetOrientation() + sign * SoloFrontalArc / 2.0f;
+                        Position const mark = {_soloFrontalOrigin.GetPositionX() + distance * std::cos(angle),
+                            _soloFrontalOrigin.GetPositionY() + distance * std::sin(angle), blackhornPos.GetPositionZ()};
+                        PlaceSoloMarker(mark, breath ? SPELL_SOLO_BREATH_MARKER : SPELL_SOLO_SHOCK_MARKER, SoloFrontalWarning + 500);
+                    }
+                }
+                for (int step = -2; step <= 2; ++step)
+                {
+                    float const angle = _soloFrontalOrigin.GetOrientation() + SoloFrontalArc * step / 6.0f;
+                    Position const edge = {_soloFrontalOrigin.GetPositionX() + SoloFrontalRange * std::cos(angle),
+                        _soloFrontalOrigin.GetPositionY() + SoloFrontalRange * std::sin(angle), blackhornPos.GetPositionZ()};
+                    PlaceSoloMarker(edge, breath ? SPELL_SOLO_BREATH_MARKER : SPELL_SOLO_SHOCK_MARKER, SoloFrontalWarning + 500);
+                }
+
+                events.ScheduleEvent(breath ? EVENT_SOLO_BREATH_IMPACT : EVENT_SOLO_SHOCK_IMPACT, SoloFrontalWarning);
+                if (!breath)
+                    events.ScheduleEvent(EVENT_SOLO_SHOCK, IsHeroic() ? 19000 : 23000);
+            }
+
+            void FinishSoloFrontal(bool breath)
+            {
+                _soloFrontal = false;
+                Creature* caster = breath ? GetSoloGoriona() : me;
+                if (!caster)
+                    return;
+
+                caster->ClearUnitState(UNIT_STATE_CANNOT_TURN);
+                if (breath && !_soloGorionaGrounded)
+                    return;
+
+                if (breath)
+                    caster->CastSpell(caster, SPELL_SOLO_BREATH_VISUAL, true);
+                else
+                    caster->HandleEmoteCommand(EMOTE_ONESHOT_ATTACK2HTIGHT);
+                if (Player* player = GetSoloPlayer())
+                {
+                    if (_soloFrontalOrigin.GetExactDist2d(player) <= SoloFrontalRange && _soloFrontalOrigin.HasInArc(SoloFrontalArc, player))
+                        DealSoloDamage(caster, player, breath ? SPELL_TWILIGHT_BREATH : SPELL_SHOCKWAVE, IsHeroic() ? 150 : 115);
+                    if (!breath && player->IsAlive())
+                        me->GetMotionMaster()->MoveChase(player);
+                }
+            }
 
             void DespawnCreatures(uint32 entry)
             {
@@ -629,6 +1181,14 @@ class npc_warmaster_blackhorn_goriona: public CreatureScript
 
             void DoAction(int32 action) override
             {
+                if (action == ACTION_SOLO_GORIONA)
+                {
+                    _soloControlled = true;
+                    events.Reset();
+                    me->SetReactState(REACT_PASSIVE);
+                    me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC);
+                    return;
+                }
                 if (action == ACTION_SECOND_PHASE)
                 {
                     phase = 1;
@@ -650,9 +1210,24 @@ class npc_warmaster_blackhorn_goriona: public CreatureScript
                 }
             }
 
+            void DamageTaken(Unit* attacker, uint32& damage) override
+            {
+                if (!_soloControlled || !damage)
+                    return;
+
+                uint32 const sharedDamage = damage;
+                damage = 0;
+                if (!attacker || attacker == me || me->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE))
+                    return;
+
+                if (Creature* boss = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_BLACKHORN)); boss && boss->IsAlive() &&
+                    instance->GetBossState(DATA_BLACKHORN) == IN_PROGRESS)
+                    attacker->DealDamage(boss, sharedDamage, nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
+            }
+
             void UpdateAI(uint32 diff) override
             {
-                if (!UpdateVictim())
+                if (_soloControlled || !UpdateVictim())
                     return;
 
                 events.Update(diff);
@@ -775,6 +1350,7 @@ class npc_warmaster_blackhorn_goriona: public CreatureScript
             EventMap events;
             uint8 phase;
             InstanceScript* instance;
+            bool _soloControlled = false;
 
             struct TwilightFlamesSelector 
             {
@@ -1469,9 +2045,12 @@ class npc_dragon_soul_sky_captain_swayze : public CreatureScript
                     }
                     else if (action == GOSSIP_ACTION_INFO_DEF + 2)
                     {
-                        creature->SummonCreature(NPC_BLACKHORN, blackhornPos);
-                        creature->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
-                        creature->AI()->DoAction(ACTION_START);
+                        if (creature->HasFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP) &&
+                            creature->SummonCreature(NPC_BLACKHORN, blackhornPos))
+                        {
+                            creature->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
+                            creature->AI()->DoAction(ACTION_START);
+                        }
                     }
                     else if (action == GOSSIP_ACTION_INFO_DEF + 3)
                     {
@@ -1585,23 +2164,29 @@ class npc_dragon_soul_sky_captain_swayze : public CreatureScript
                         case EVENT_INTRO_1:
                             me->SummonCreature(NPC_SKYFIRE, customPos[0]);
                             Talk(SAY_SWAYZE_EVENT_1);
-                            events.ScheduleEvent(EVENT_INTRO_2, 7000);
+                            events.ScheduleEvent(EVENT_INTRO_2, IsSoloBlackhorn(me->GetMap()) ? 5000 : 7000);
                             break;
                         case EVENT_INTRO_2:
                             if (Creature* pBlackhorn = me->FindNearestCreature(NPC_BLACKHORN, 300.0f))
-                                pBlackhorn->AI()->Talk(SAY_INTRO);
-                            events.ScheduleEvent(EVENT_INTRO_3, 8000);
+                            {
+                                if (IsSoloBlackhorn(me->GetMap()))
+                                    pBlackhorn->AI()->DoAction(ACTION_SOLO_ARRIVAL);
+                                else
+                                    pBlackhorn->AI()->Talk(SAY_INTRO);
+                            }
+                            events.ScheduleEvent(EVENT_INTRO_3, IsSoloBlackhorn(me->GetMap()) ? 6500 : 8000);
                             break;
                         case EVENT_INTRO_3:
                             Talk(SAY_SWAYZE_PRE_2);
                             for (uint8 i = 0; i < 4; ++i)
                                 me->SummonCreature(NPC_ENGINE_STALKER, enginePos[i]);
-                            events.ScheduleEvent(EVENT_INTRO_4, 5000);
+                            events.ScheduleEvent(EVENT_INTRO_4, IsSoloBlackhorn(me->GetMap()) ? 3000 : 5000);
                             break;
                         case EVENT_INTRO_4:
                             if (Creature* pBlackhorn = me->FindNearestCreature(NPC_BLACKHORN, 300.0f))
                                 pBlackhorn->AI()->DoAction(ACTION_START_BATTLE);
-                            events.ScheduleEvent(EVENT_INTRO_5, 7000);
+                            if (!IsSoloBlackhorn(me->GetMap()))
+                                events.ScheduleEvent(EVENT_INTRO_5, 7000);
                             break;
                         case EVENT_INTRO_5:
                             Talk(SAY_SWAYZE_EVENT_2);

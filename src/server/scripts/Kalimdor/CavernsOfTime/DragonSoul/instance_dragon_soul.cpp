@@ -123,6 +123,7 @@ class instance_dragon_soul : public InstanceMapScript
                 uiAllianceShipFirstGUID = ObjectGuid::Empty;
                 uiHordeShipGUID = ObjectGuid::Empty;
                 uiSwayzeGUID = ObjectGuid::Empty;
+                uiReevsGUID = ObjectGuid::Empty;
                 // teleports
                 uiWyrmrestBaseFromSummitGUID = ObjectGuid::Empty;
                 uiWyrmrestBaseFromGunshipGUID = ObjectGuid::Empty;
@@ -284,11 +285,26 @@ class instance_dragon_soul : public InstanceMapScript
                         uiBlackhornGUID = creature->GetGUID();
                         break;
                     case NPC_SKY_CAPTAIN_SWAYZE:
+                    case NPC_KAANU_REEVS:
+                    {
+                        bool const isCaptain = creature->GetEntry() == NPC_SKY_CAPTAIN_SWAYZE;
                         if (creature->GetPositionZ() > 200.0f)
-                            uiSwayzeGUID = creature->GetGUID();
-                        if (GetBossState(DATA_BLACKHORN) == DONE)
+                        {
+                            // The Ultraxion outro and Thrall's load path can both create the summit crew.
+                            ObjectGuid& crewGuid = isCaptain ? uiSwayzeGUID : uiReevsGUID;
+                            if (Creature* crew = instance->GetCreature(crewGuid); crew && crew != creature && crew->IsAlive())
+                            {
+                                creature->SetVisible(false);
+                                creature->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
+                                creature->DespawnOrUnsummon(1);
+                                return;
+                            }
+                            crewGuid = creature->GetGUID();
+                        }
+                        if (isCaptain && GetBossState(DATA_BLACKHORN) == DONE)
                             creature->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
                         break;
+                    }
                     case NPC_TWILIGHT_ASSAULTER_1:
                     case NPC_TWILIGHT_ASSAULTER_2:
                     case NPC_TWILIGHT_ASSAULTER_3:
@@ -460,6 +476,14 @@ class instance_dragon_soul : public InstanceMapScript
                     case NPC_BLACKHORN:
                         uiBlackhornGUID = ObjectGuid::Empty;
                         break;
+                    case NPC_SKY_CAPTAIN_SWAYZE:
+                    case NPC_KAANU_REEVS:
+                    {
+                        ObjectGuid& crewGuid = creature->GetEntry() == NPC_SKY_CAPTAIN_SWAYZE ? uiSwayzeGUID : uiReevsGUID;
+                        if (crewGuid == creature->GetGUID())
+                            crewGuid = ObjectGuid::Empty;
+                        break;
+                    }
                     case NPC_DEATHWING:
                         uiDeathwingGUID = ObjectGuid::Empty;
                         break;
@@ -1453,6 +1477,7 @@ class instance_dragon_soul : public InstanceMapScript
                 ObjectGuid uiAllianceShipFirstGUID;
                 ObjectGuid uiHordeShipGUID;
                 ObjectGuid uiSwayzeGUID;
+                ObjectGuid uiReevsGUID;
                 // teleports
                 ObjectGuid uiWyrmrestBaseFromSummitGUID;
                 ObjectGuid uiWyrmrestBaseFromGunshipGUID;

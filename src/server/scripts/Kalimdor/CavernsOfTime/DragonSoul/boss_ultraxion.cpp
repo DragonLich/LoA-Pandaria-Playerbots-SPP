@@ -22,8 +22,10 @@
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
 #include "SpellMgr.h"
+#include "ThreatManager.h"
 #include "dragon_soul.h" 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 // 109192 105211
@@ -174,20 +176,25 @@ namespace
 {
     constexpr uint32 SoloNormalEnrage = 480000;
     constexpr uint32 SoloHeroicEnrage = 360000;
+    constexpr uint32 SoloNoMeleeLimit = 10000;
     constexpr uint32 SoloHourTimeout = 10000;
     constexpr uint32 SoloNormalWaveInterval = 35000;
     constexpr uint32 SoloHeroicWaveInterval = 24000;
-    constexpr uint32 SoloWaveLifetime = 9000;
-    constexpr float SoloWaveLength = 42.0f;
+    constexpr uint32 SoloWaveLifetime = 10000;
+    constexpr int SoloWaveStart = 21;
+    constexpr int SoloWaveEnd = -56;
     constexpr float SoloWaveSpeed = 9.0f;
     constexpr float SoloWaveDepth = 3.5f;
+    constexpr int SoloWaveTrackSpacing = 7;
+    constexpr float SoloWaveVisualReach = 36.0f;
     constexpr float SoloCorridorHalfWidth = 6.0f;
-    constexpr float SoloCorridorShift = 8.0f;
+    constexpr std::array<float, 6> SoloCorridorCenters = {-16.0f, -12.0f, -8.0f, 8.0f, 12.0f, 16.0f};
     constexpr int32 SoloNormalWaveDamage = 45;
     constexpr int32 SoloHeroicWaveDamage = 75;
     constexpr uint32 SoloNormalRendInterval = 15000;
     constexpr uint32 SoloHeroicRendInterval = 10000;
     constexpr uint8 SoloMaxRendStacks = 6;
+    constexpr float SoloRendDamageMultiplier = 1.5f;
     constexpr uint32 SoloCleanseCooldownSeconds = 35;
 }
 
@@ -310,10 +317,7 @@ class boss_ultraxion: public CreatureScript
 
                 DoCastAOE(SPELL_HEROIC_WILL_AOE, true);
                 if (_soloPlayerGuid)
-                {
-                    events.ScheduleEvent(EVENT_HOUR_OF_TWILIGHT, GetSoloEnrage());
                     events.ScheduleEvent(EVENT_SOLO_WAVE, IsHeroic() ? 15000 : 25000);
-                }
                 else
                 {
                     events.ScheduleEvent(EVENT_UNSTABLE_MONSTROSITY, 1000);
@@ -610,18 +614,8 @@ class boss_ultraxion: public CreatureScript
                         case EVENT_HOUR_OF_TWILIGHT:
                             Talk(SAY_TWILIGHT);
                             Talk(ANN_HOT);
-                            if (_soloPlayerGuid)
-                            {
-                                _soloHourPending = true;
-                                events.CancelEvent(EVENT_SOLO_WAVE);
-                                summons.DespawnEntry(WORLD_TRIGGER);
-                                events.ScheduleEvent(EVENT_SOLO_HOUR_CAST, 1);
-                            }
-                            else
-                            {
-                                DoCast(SPELL_HOUR_OF_TWILIGHT);
-                                events.ScheduleEvent(EVENT_HOUR_OF_TWILIGHT, 45000);
-                            }
+                            DoCast(SPELL_HOUR_OF_TWILIGHT);
+                            events.ScheduleEvent(EVENT_HOUR_OF_TWILIGHT, 45000);
                             break;
                         case EVENT_SOLO_HOUR_CAST:
                             events.ScheduleEvent(EVENT_SOLO_HOUR_CAST, 1500);
@@ -646,6 +640,8 @@ class boss_ultraxion: public CreatureScript
             uint8 phase;
             ObjectGuid _soloPlayerGuid;
             uint32 _soloElapsed = 0;
+            uint32 _soloNoMeleeElapsed = 0;
+            uint32 _soloHourDeadline = 0;
             uint32 _soloNextPulse = 6000;
             bool _soloHourPending = false;
             uint32 _soloNextRend = 10000;
@@ -665,11 +661,14 @@ class boss_ultraxion: public CreatureScript
             {
                 _soloPlayerGuid = ObjectGuid::Empty;
                 _soloElapsed = 0;
+                _soloNoMeleeElapsed = 0;
+                _soloHourDeadline = 0;
                 _soloNextPulse = 6000;
                 _soloHourPending = false;
                 _soloNextRend = IsHeroic() ? SoloHeroicRendInterval : SoloNormalRendInterval;
                 _soloWaveHit = false;
                 _soloWaveReference = ObjectGuid::Empty;
+                _soloCorridorCenter = 0.0f;
             }
 
             void DealSoloShadowDamage(Player* player, uint32 spellId, uint32 damage)
@@ -706,6 +705,43 @@ class boss_ultraxion: public CreatureScript
                     (position.GetPositionY() - _soloWaveOrigin.GetPositionY()) * std::sin(_soloWaveAngle);
             }
 
+            float SelectSoloCorridorCenter() const
+            {
+                std::array<float, SoloCorridorCenters.size()> candidates;
+                auto end = candidates.begin();
+                for (float center : SoloCorridorCenters)
+                {
+                    // The near half of the corridor can be walkable even if its center is over the lip.
+                    float const inner = center - std::copysign(SoloCorridorHalfWidth - 2.0f, center);
+                    if (HasSoloWaveFloor(GetSoloWavePosition(0.0f, inner)))
+                        *end++ = center;
+                }
+
+                if (end == candidates.begin())
+                    return 0.0f;
+                if (end == candidates.begin() + 1)
+                    return candidates.front();
+
+                end = std::remove(candidates.begin(), end, _soloCorridorCenter);
+                return candidates[urand(0, uint32(end - candidates.begin() - 1))];
+            }
+
+            Creature* SummonSoloWaveMarker(Position const& position, uint32 spell)
+            {
+                if (Creature* marker = me->SummonCreature(WORLD_TRIGGER, position, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(SoloWaveLifetime)))
+                {
+                    if (Aura* aura = marker->AddAura(spell, marker))
+                    {
+                        aura->SetMaxDuration(SoloWaveLifetime);
+                        aura->SetDuration(SoloWaveLifetime);
+                        return marker;
+                    }
+
+                    marker->DespawnOrUnsummon();
+                }
+                return nullptr;
+            }
+
             void StartSoloWave()
             {
                 Player* player = ObjectAccessor::GetPlayer(*me, _soloPlayerGuid);
@@ -715,45 +751,36 @@ class boss_ultraxion: public CreatureScript
                 // The player fights on the lip facing Ultraxion, away from the summit center.
                 _soloWaveOrigin = player->GetPosition();
                 _soloWaveAngle = _soloWaveOrigin.GetAngle(me);
-                _soloCorridorCenter = urand(0, 1) ? SoloCorridorShift : -SoloCorridorShift;
-                if (!HasSoloWaveFloor(GetSoloWavePosition(0.0f, _soloCorridorCenter)))
-                    _soloCorridorCenter = HasSoloWaveFloor(GetSoloWavePosition(0.0f, -_soloCorridorCenter)) ? -_soloCorridorCenter : 0.0f;
+                _soloCorridorCenter = SelectSoloCorridorCenter();
 
                 _soloWaveReference = ObjectGuid::Empty;
                 _soloWaveHit = false;
-                _soloWavePrevious = SoloWaveLength / 2.0f;
+                _soloWavePrevious = SoloWaveStart;
 
                 for (int side : {-1, 1})
                 {
                     // Draw the edges of the safe corridor on the ledge.
                     float const edge = _soloCorridorCenter + side * SoloCorridorHalfWidth;
-                    for (int step = -3; step <= 3; ++step)
+                    for (int forward = SoloWaveEnd; forward <= SoloWaveStart; forward += SoloWaveTrackSpacing)
                     {
-                        Position const mark = GetSoloWavePosition(step * SoloWaveLength / 6.0f, edge);
-                        if ((step < -1 || step > 1) && !HasSoloWaveFloor(mark))
+                        Position const mark = GetSoloWavePosition(forward, edge);
+                        if (std::abs(forward) > SoloWaveTrackSpacing && !HasSoloWaveFloor(mark))
                             continue;
-                        if (Creature* marker = me->SummonCreature(WORLD_TRIGGER, mark, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(SoloWaveLifetime)))
-                            marker->AddAura(SPELL_SOLO_WAVE_TRACK, marker);
+                        SummonSoloWaveMarker(mark, SPELL_SOLO_WAVE_TRACK);
                     }
 
                     // Adjacent circles make up a single front. All use the same path length and speed.
-                    for (uint8 lane = 0; lane < 5; ++lane)
+                    for (float lateral = edge + side * 3.0f; side * lateral <= SoloWaveVisualReach + 3.0f; lateral += side * 6.0f)
                     {
-                        float const lateral = edge + side * (3.0f + 6.0f * lane);
-                        Position const start = GetSoloWavePosition(SoloWaveLength / 2.0f, lateral);
-                        Creature* wave = me->SummonCreature(WORLD_TRIGGER, start, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(SoloWaveLifetime));
+                        Position const start = GetSoloWavePosition(SoloWaveStart, lateral);
+                        Creature* wave = SummonSoloWaveMarker(start, SPELL_SOLO_WAVE_VISUAL);
                         if (!wave)
                             continue;
 
                         wave->SetCanFly(true);
                         wave->SetDisableGravity(true);
-                        if (!wave->AddAura(SPELL_SOLO_WAVE_VISUAL, wave))
-                        {
-                            wave->DespawnOrUnsummon();
-                            continue;
-                        }
 
-                        Position const end = GetSoloWavePosition(-SoloWaveLength / 2.0f, lateral);
+                        Position const end = GetSoloWavePosition(SoloWaveEnd, lateral);
                         Movement::MoveSplineInit movement(wave);
                         movement.MoveTo(end.GetPositionX(), end.GetPositionY(), end.GetPositionZ(), false);
                         movement.SetFly();
@@ -780,7 +807,7 @@ class boss_ultraxion: public CreatureScript
                 float const current = GetSoloWaveForward(front->GetPosition());
                 // Running past either end still crosses the front at its outermost row.
                 float const playerForward = std::clamp(GetSoloWaveForward(player->GetPosition()),
-                    -SoloWaveLength / 2.0f, SoloWaveLength / 2.0f);
+                    float(SoloWaveEnd), float(SoloWaveStart));
                 float const lateral = (player->GetPositionY() - _soloWaveOrigin.GetPositionY()) * std::cos(_soloWaveAngle) -
                     (player->GetPositionX() - _soloWaveOrigin.GetPositionX()) * std::sin(_soloWaveAngle);
                 if (std::fabs(lateral - _soloCorridorCenter) > SoloCorridorHalfWidth &&
@@ -797,18 +824,52 @@ class boss_ultraxion: public CreatureScript
 
             void ApplySoloMortalRend(Player* player)
             {
-                if (Aura* aura = player->GetAura(SPELL_SOLO_MORTAL_REND, me->GetGUID()))
+                Aura* aura = player->GetAura(SPELL_SOLO_MORTAL_REND, me->GetGUID());
+                if (aura)
                 {
-                    if (aura->GetStackAmount() < SoloMaxRendStacks)
-                        aura->SetStackAmount(aura->GetStackAmount() + 1);
-                    return;
-                }
+                    if (aura->GetStackAmount() >= SoloMaxRendStacks)
+                        return;
 
-                if (Aura* aura = me->AddAura(SPELL_SOLO_MORTAL_REND, player))
+                    aura->SetStackAmount(aura->GetStackAmount() + 1);
+                }
+                else
                 {
+                    aura = me->AddAura(SPELL_SOLO_MORTAL_REND, player);
+                    if (!aura)
+                        return;
+
                     aura->SetMaxDuration(-1);
                     aura->SetDuration(-1);
                 }
+
+                // SetStackAmount rebuilds the effect from its original base amount.
+                if (AuraEffect* damage = aura->GetEffect(EFFECT_0))
+                    damage->ChangeAmount(damage->GetFloatAmount() * SoloRendDamageMultiplier);
+            }
+
+            bool HasSoloMeleeTarget() const
+            {
+                for (ThreatReference const* reference : me->GetThreatManager().GetUnsortedThreatList())
+                {
+                    Unit const* target = reference->GetVictim();
+                    if (reference->IsAvailable() && target->IsAlive() && me->IsWithinMeleeRange(target) &&
+                        me->IsValidAttackTarget(target) && me->IsWithinLOSInMap(target))
+                        return true;
+                }
+
+                return false;
+            }
+
+            void BeginSoloHour()
+            {
+                _soloHourPending = true;
+                _soloHourDeadline = std::min(_soloElapsed, GetSoloEnrage()) + SoloHourTimeout;
+                _soloWaveReference = ObjectGuid::Empty;
+                events.CancelEvent(EVENT_SOLO_WAVE);
+                summons.DespawnEntry(WORLD_TRIGGER);
+                Talk(SAY_TWILIGHT);
+                Talk(ANN_HOT);
+                events.ScheduleEvent(EVENT_SOLO_HOUR_CAST, 1);
             }
 
             bool UpdateSoloEncounter(uint32 diff)
@@ -821,16 +882,23 @@ class boss_ultraxion: public CreatureScript
                 }
 
                 _soloElapsed += diff;
-                if (_soloElapsed >= GetSoloEnrage() + SoloHourTimeout)
+                if (!_soloHourPending)
                 {
+                    _soloNoMeleeElapsed = HasSoloMeleeTarget() ? 0 : _soloNoMeleeElapsed + diff;
+                    if (_soloNoMeleeElapsed >= SoloNoMeleeLimit || _soloElapsed >= GetSoloEnrage())
+                        BeginSoloHour();
+                }
+
+                if (_soloHourPending)
+                {
+                    if (_soloElapsed < _soloHourDeadline)
+                        return true;
+
                     DoCast(me, SPELL_TWILIGHT_ERUPTION, true);
                     if (player->IsAlive())
                         me->Kill(player, true, sSpellMgr->GetSpellInfo(SPELL_HOUR_OF_TWILIGHT_DMG, GetDifficulty()));
                     return false;
                 }
-
-                if (_soloElapsed >= GetSoloEnrage())
-                    return true;
 
                 if (_soloWaveReference)
                     CheckSoloWaves(player);
