@@ -526,7 +526,7 @@ class boss_hagara_the_stormbinder: public CreatureScript
                     crystalCount--;
                     if (crystalCount == 0)
                     {
-                        if (action == ACTION_CRYSTAL_DIED_ACH && instance)
+                        if (action == ACTION_CRYSTAL_DIED_ACH && instance && instance->instance->GetPlayersCountExceptGMs() > 1)
                             instance->DoUpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_BE_SPELL_TARGET, SPELL_HOLDING_HANDS_ACHIEVEMENT);
 
                         SpecialPhaseEnd();

@@ -17,6 +17,7 @@
 
 #include "ScriptPCH.h"
 #include "dragon_soul.h"
+#include "DBCStores.h"
 #include "Group.h"
 #include "LFGMgr.h"
 #include "LFGQueue.h"
@@ -63,6 +64,17 @@ namespace
     constexpr std::array<uint32, 2> WyrmrestDefenderEntries = { NPC_WYRMREST_DEFENDER, NPC_WYRMREST_DEFENDER_2 };
     constexpr uint8 SoloUltraxionDrakes = 4;
     constexpr uint32 SoloUltraxionDrakeInterval = 6000;
+
+    uint32 GetSoloKillAchievement(uint32 encounter)
+    {
+        switch (encounter)
+        {
+            case DATA_ZONOZZ:  return 6128; // Ping Pong Champion
+            case DATA_HAGARA:  return 6175; // Holding Hands
+            case DATA_MADNESS: return 6180; // Chromatic Champion
+            default:           return 0;
+        }
+    }
 
     bool IsWyrmrestOpeningTrash(uint32 entry)
     {
@@ -166,6 +178,11 @@ class instance_dragon_soul : public InstanceMapScript
 
             void OnPlayerEnter(Player* player) override
             {
+                if (!player->IsGameMaster())
+                    for (ObjectGuid& soloPlayer : _soloAchievementPlayers)
+                        if (soloPlayer && soloPlayer != player->GetGUID())
+                            soloPlayer = ObjectGuid::Empty;
+
                 if (UsesWyrmrestOpening())
                     _openingEvents.RescheduleEvent(EVENT_POSITION_COMMANDER, 200);
 
@@ -932,8 +949,12 @@ class instance_dragon_soul : public InstanceMapScript
 
             bool SetBossState(uint32 type, EncounterState state) override
             {
+                EncounterState const previousState = GetBossState(type);
                 if (!InstanceScript::SetBossState(type, state))
                     return false;
+
+                if (uint32 achievement = GetSoloKillAchievement(type); achievement && !IsLFR())
+                    UpdateSoloKillAchievement(type, previousState, state, achievement);
 
                 if (UsesWyrmrestOpening() && type == DATA_MORCHOK && (state == IN_PROGRESS || state == DONE))
                 {
@@ -1320,6 +1341,31 @@ class instance_dragon_soul : public InstanceMapScript
             }
 
             private:
+                std::array<ObjectGuid, MAX_ENCOUNTER> _soloAchievementPlayers{};
+
+                void UpdateSoloKillAchievement(uint32 encounter, EncounterState previousState, EncounterState state, uint32 achievement)
+                {
+                    ObjectGuid& soloPlayer = _soloAchievementPlayers[encounter];
+                    ObjectGuid const participant = soloPlayer;
+                    soloPlayer = ObjectGuid::Empty;
+
+                    if (state == IN_PROGRESS && instance->GetPlayersCountExceptGMs() == 1)
+                    {
+                        for (auto const& reference : instance->GetPlayers())
+                            if (Player* player = reference.GetSource(); player && !player->IsGameMaster())
+                            {
+                                soloPlayer = player->GetGUID();
+                                break;
+                            }
+                    }
+                    else if (state == DONE && previousState == IN_PROGRESS && participant && instance->GetPlayersCountExceptGMs() == 1)
+                    {
+                        if (Player* player = instance->GetPlayer(participant); player && !player->IsGameMaster())
+                            if (AchievementEntry const* entry = sAchievementStore.LookupEntry(achievement))
+                                player->CompletedAchievement(entry);
+                    }
+                }
+
                 bool UsesWyrmrestOpening() const
                 {
                     Difficulty const mode = instance->GetDifficulty();

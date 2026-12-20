@@ -131,6 +131,8 @@ enum Spells
     SPELL_SHADOW_GAZE               = 109391,
     SPELL_BLOOD_OF_GORATH_DUMMY_3   = 103932,
 
+    SPELL_MOLTEN_METEOR             = 108832,
+
     // Twilight Assaulter
     SPELL_TWLIGHT_FLAMES_CHANNEL    = 105655,
     SPELL_TWILIGHT_FLAMES_DMG       = 105579,
@@ -254,10 +256,14 @@ enum Events
     EVENT_SOLO_ASSAULTER_ENGAGE = 70,
     EVENT_DEATHWING_HIDE         = 71,
     EVENT_SOLO_ASSAULTER_LAND    = 72,
+    EVENT_DEATHWING_PATROL       = 73,
+    EVENT_DEATHWING_METEOR       = 74,
 };
 
 enum Misc
 {
+    POINT_DEATHWING_PATROL = 1,
+    POINT_DEATHWING_INTRO = 4,
     POINT_LAST      = 5,
     POINT_ASSAULTER = 6,
     POINT_SOLO_ASSAULTER_LAND = 7,
@@ -266,9 +272,12 @@ enum Misc
 enum DeathwingSceneAction
 {
     ACTION_DEATHWING_DEPART = 13,
+    ACTION_DEATHWING_PATROL = 14,
 };
 
 const Position DeathwingEventPos = {-1648.428f, -2380.605f, 387.681f, 3.195251f};
+const Position DeathwingApproachPos = {-1671.63f, -2349.82f, 376.255f, 0.0f};
+const Position DeathwingFarPatrolPos = {-1895.28f, -2224.41f, 373.882f, 0.0f};
 const Position DeathwingDespawnPos = {-1417.52f, -2193.82f, 374.776f, 0.0f};
 
 class npc_dragon_soul_ancient_water_lord : public CreatureScript
@@ -1377,6 +1386,8 @@ class npc_dragon_soul_thrall : public CreatureScript
                         events.RescheduleEvent(EVENT_SPAWN_DRAGONS, 500);
                         break;
                     case ACTION_START_ULTRAXION:
+                        if (Creature* deathwing = instance->instance->GetCreature(_sceneDeathwingGuid); deathwing && deathwing->IsVisible())
+                            deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
                         events.RescheduleEvent(EVENT_DEATHWING_INTRO_3, 500);
                         break;
                     case ACTION_LOAD_EVENT:
@@ -1558,7 +1569,9 @@ class npc_dragon_soul_thrall : public CreatureScript
                             if (!CanStartGauntlet(instance->GetData(DATA_ULTRAXION_TRASH)))
                                 break;
 
-                            if (!EnsureSceneDeathwing())
+                            if (Creature* deathwing = EnsureSceneDeathwing(false))
+                                deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
+                            else
                             {
                                 me->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
                                 break;
@@ -1574,6 +1587,8 @@ class npc_dragon_soul_thrall : public CreatureScript
                             break;
                         case EVENT_DEATHWING_INTRO_2:
                             SpeakAsDeathwing(SAY_DEATHWING_INTRO_2);
+                            if (Creature* deathwing = instance->instance->GetCreature(_sceneDeathwingGuid))
+                                deathwing->AI()->DoAction(ACTION_DEATHWING_PATROL);
                             events.ScheduleEvent(EVENT_DRAGONS_INTRO_1, 16000);
                             break;
                         case EVENT_DRAGONS_INTRO_1:
@@ -1702,11 +1717,11 @@ class npc_dragon_soul_thrall : public CreatureScript
                 EventMap events;
                 ObjectGuid _sceneDeathwingGuid;
 
-                Creature* EnsureSceneDeathwing()
+                Creature* EnsureSceneDeathwing(bool startIfHidden = true)
                 {
                     if (Creature* deathwing = instance->instance->GetCreature(_sceneDeathwingGuid); deathwing && deathwing->IsAlive())
                     {
-                        if (!deathwing->IsVisible())
+                        if (startIfHidden && !deathwing->IsVisible())
                             deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
                         return deathwing;
                     }
@@ -1718,7 +1733,8 @@ class npc_dragon_soul_thrall : public CreatureScript
                         return nullptr;
 
                     _sceneDeathwingGuid = deathwing->GetGUID();
-                    deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
+                    if (startIfHidden && !deathwing->IsVisible())
+                        deathwing->AI()->DoAction(ACTION_DEATHWING_INTRO);
                     return deathwing;
                 }
 
@@ -1761,6 +1777,8 @@ class npc_dragon_soul_deathwing_event : public CreatureScript
             npc_dragon_soul_deathwing_eventAI(Creature* creature) : ScriptedAI(creature)
             {
                 me->SetWalk(false);
+                // Point splines use run speed for gravity-disabled creatures without the flying movement flag.
+                me->SetSpeed(MOVE_RUN, 5, true);
                 me->SetSpeed(MOVE_FLIGHT, 5, true);
                 me->SetVisibilityDistanceOverride(VisibilityDistanceType::Large);
                 me->setActive(true);
@@ -1769,8 +1787,13 @@ class npc_dragon_soul_deathwing_event : public CreatureScript
             void Reset() override
             {
                 events.Reset();
-                me->GetMotionMaster()->MoveIdle();
+                me->GetMotionMaster()->Clear();
+                me->InterruptNonMeleeSpells(true);
                 me->SetVisible(false);
+                _patrolling = true;
+                _flyToFarPoint = true;
+                if (ShouldAttackTemple())
+                    events.ScheduleEvent(EVENT_DEATHWING_PATROL, 5000);
             }
 
             void DoAction(int32 action) override
@@ -1779,20 +1802,24 @@ class npc_dragon_soul_deathwing_event : public CreatureScript
                 {
                     case ACTION_DEATHWING_INTRO:
                         events.Reset();
-                        me->GetMotionMaster()->MoveIdle();
-                        me->SetCanFly(true);
-                        me->SetDisableGravity(true);
-                        me->SetAnimTier(AnimTier::Fly);
-                        me->SetPhaseMask(1, true);
-                        me->NearTeleportTo(DeathwingEventPos.GetPositionX(), DeathwingEventPos.GetPositionY(),
-                            DeathwingEventPos.GetPositionZ(), DeathwingEventPos.GetOrientation());
-                        me->SetVisible(true);
+                        _patrolling = false;
+                        StartFlight();
+                        me->GetMotionMaster()->MovePoint(POINT_DEATHWING_INTRO, DeathwingEventPos, false);
                         break;
                     case ACTION_DEATHWING_RESET:
                         Reset();
                         break;
+                    case ACTION_DEATHWING_PATROL:
+                        events.Reset();
+                        _patrolling = true;
+                        _flyToFarPoint = true;
+                        events.ScheduleEvent(EVENT_DEATHWING_PATROL, 1);
+                        break;
                     case ACTION_DEATHWING_DEPART:
-                        me->GetMotionMaster()->MovePoint(POINT_LAST, DeathwingDespawnPos);
+                        events.Reset();
+                        _patrolling = false;
+                        StartFlight();
+                        me->GetMotionMaster()->MovePoint(POINT_LAST, DeathwingDespawnPos, false);
                         events.RescheduleEvent(EVENT_DEATHWING_HIDE, 12000);
                         break;
                 }
@@ -1800,19 +1827,76 @@ class npc_dragon_soul_deathwing_event : public CreatureScript
 
             void MovementInform(uint32 type, uint32 pointId) override
             {
-                if (type == POINT_MOTION_TYPE && pointId == POINT_LAST)
+                if (type != POINT_MOTION_TYPE)
+                    return;
+
+                if (pointId == POINT_LAST)
                     FinishDeparture();
+                else if (pointId == POINT_DEATHWING_PATROL || pointId == POINT_DEATHWING_INTRO)
+                {
+                    me->SetFacingTo(me->GetAngle(&customPos[5]));
+                    if (ShouldAttackTemple())
+                        events.RescheduleEvent(EVENT_DEATHWING_METEOR, 500);
+                }
             }
 
             void UpdateAI(uint32 diff) override
             {
                 events.Update(diff);
-                if (events.ExecuteEvent() == EVENT_DEATHWING_HIDE)
-                    FinishDeparture();
+                switch (events.ExecuteEvent())
+                {
+                    case EVENT_DEATHWING_PATROL:
+                        if (ShouldAttackTemple())
+                        {
+                            StartFlight();
+                            me->GetMotionMaster()->MovePoint(POINT_DEATHWING_PATROL,
+                                _flyToFarPoint ? DeathwingFarPatrolPos : DeathwingEventPos, false);
+                            _flyToFarPoint = !_flyToFarPoint;
+                        }
+                        break;
+                    case EVENT_DEATHWING_METEOR:
+                        if (ShouldAttackTemple())
+                        {
+                            me->CastSpell(customPos[5], SPELL_MOLTEN_METEOR, false);
+                            if (_patrolling)
+                                events.ScheduleEvent(EVENT_DEATHWING_PATROL, 6000);
+                        }
+                        break;
+                    case EVENT_DEATHWING_HIDE:
+                        FinishDeparture();
+                        break;
+                }
             }
 
         private:
             EventMap events;
+            bool _patrolling = false;
+            bool _flyToFarPoint = true;
+
+            bool ShouldAttackTemple() const
+            {
+                InstanceScript* instance = me->GetInstanceScript();
+                if (!instance || instance->GetBossState(DATA_ULTRAXION) == DONE || instance->GetData(DATA_ULTRAXION_TRASH) == DONE)
+                    return false;
+
+                ObjectGuid const actor = instance->GetGuidData(DATA_DRAGON_SOUL_EVENT);
+                return !actor || actor == me->GetGUID();
+            }
+
+            void StartFlight()
+            {
+                me->InterruptNonMeleeSpells(true);
+                me->SetCanFly(true);
+                me->SetDisableGravity(true);
+                me->SetAnimTier(AnimTier::Fly);
+                if (!me->IsVisible())
+                {
+                    me->SetPhaseMask(1, true);
+                    me->NearTeleportTo(DeathwingApproachPos.GetPositionX(), DeathwingApproachPos.GetPositionY(),
+                        DeathwingApproachPos.GetPositionZ(), DeathwingApproachPos.GetOrientation());
+                    me->SetVisible(true);
+                }
+            }
 
             void FinishDeparture()
             {

@@ -17,8 +17,13 @@
 
 #include "ScriptPCH.h"
 #include "dragon_soul.h"
+#include "DBCStores.h"
 #include "LFGMgr.h"
 #include "Group.h"
+#include "ScriptedGossip.h"
+#include "Spell.h"
+#include <algorithm>
+#include <cmath>
 
 // send SendPlaySpellVisualKit from limbs
 // 22445 + 0 before casting visual spell
@@ -46,21 +51,20 @@ enum DeathwingScriptedTexts
 
 enum AlexstraszaScriptedTexts
 {
-    SAY_ALEXSTRASZA_INTRO_1     = 0,
-    SAY_ALEXSTRASZA_INTRO_2     = 1,
+    SAY_ALEXSTRASZA_CATACLYSM   = 1,
     SAY_ALEXSTRASZA_PLATFORM    = 2,
-    SAY_ALEXSTRASZA_CATACLYSM   = 3,
     SAY_ALEXSTRASZA_PHASE_TWO   = 4,
-    SAY_ALEXSTRASZA_OUTRO       = 5
+    SAY_ALEXSTRASZA_OUTRO       = 5,
+    SAY_ALEXSTRASZA_INTRO       = 6
 };
 
 enum NozdormuScriptedTexts
 {
-    SAY_NOZDORMU_INTRO          = 0,
     SAY_NOZDORMU_PLATFORM       = 1,
     SAY_NOZDORMU_CATACLYSM      = 2,
     SAY_NOZDORMU_SECOND_PHASE   = 3,
-    SAY_NOZDORMU_OUTRO          = 4
+    SAY_NOZDORMU_OUTRO          = 4,
+    SAY_NOZDORMU_INTRO          = 5
 };
 
 enum YseraScriptedTexts
@@ -109,6 +113,7 @@ enum Spells
     SPELL_SLUMP_1                       = 106708, // phase 2
     SPELL_SLUMP_2                       = 110062, // on death ?
     SPELL_CORRUPTED_BLOOD               = 106834,
+    SPELL_CORRUPTED_BLOOD_DAMAGE        = 106835,
     SPELL_CORRUPTED_BLOOD_STACKER       = 106843,
     SPELL_CORRUPTING_PARASITE_AOE       = 108597,
     SPELL_CORRUPTING_PARASITE_DMG       = 108601,
@@ -152,6 +157,7 @@ enum Spells
     SPELL_REGENERATIVE_BLOOD_SCRIPT     = 105934,
     SPELL_REGENERATIVE_BLOOD_HEAL       = 105937,
     SPELL_REGENERATIVE_BLOOD_AURA       = 105969, // scale aura
+    SPELL_DEGENERATIVE_BITE_DAMAGE     = 105841,
 
     // Congealing Blood
     SPELL_CONGEALING_BLOOD_SUMMON       = 109089,
@@ -199,6 +205,7 @@ enum Spells
     SPELL_KALECGOS_PRESENCE_AURA        = 106029,
     SPELL_SPELLWEAVER                   = 106039,
     SPELL_SPELLWEAVING                  = 106040,
+    SPELL_SPELLWEAVE_DAMAGE             = 106043,
 
     SPELL_EXPOSE_WEAKNESS_1             = 106588,
     SPELL_EXPOSE_WEAKNESS_2             = 106600,
@@ -256,7 +263,7 @@ enum Adds
     NPC_TIME_ZONE_TARGET    = 56332,
     NPC_TIME_ZONE           = 56311,
 
-    NPC_DEATHWING_1         = 57962, // invisible ?
+    NPC_DEATHWING_1         = 57962, // Head target in the final phase.
     NPC_CONGEALING_BLOOD    = 57798,
     NPC_CONGEALING_BLOOD_T  = 57788,
     NPC_ELEMENTIUM_FRAGMENT = 56724,
@@ -277,8 +284,8 @@ enum Events
     EVENT_SPAWN_CHEST           = 2,
     // Intro
     EVENT_THRALL_INTRO          = 3,
-    EVENT_ALEXTRASZA_INTRO_1    = 4,
-    EVENT_ALEXTRASZA_INTRO_2    = 5,
+    EVENT_ALEXSTRASZA_INTRO      = 4,
+    EVENT_INTRO_READY           = 5,
     EVENT_NOZDORMU_INTRO        = 6,
     EVENT_MOVE_THRALL           = 7,
     EVENT_SUMMON_DEATHWING      = 8,
@@ -333,6 +340,9 @@ enum Events
     EVENT_FINAL_OUTRO           = 54,
     EVENT_TAKE_DRAGON_SOUL      = 55,
     EVENT_CHECK_ARMS            = 56,
+    EVENT_SOLO_PLATFORM_ABILITY  = 57,
+    EVENT_SOLO_BOLT_IMPACT      = 58,
+    EVENT_SOLO_BOLT_GROUND_TICK = 59,
 };
 
 enum Actions
@@ -349,6 +359,9 @@ enum Actions
     ACTION_END_BATTLE               = 9,
     ACTION_SECOND_PHASE             = 10,
     ACTION_CAUTERIZE_PARASITE       = 11,
+    ACTION_SOLO_UNLOCK_LIMB         = 12,
+    ACTION_SOLO_COMPLETE_PLATFORM   = 13,
+    ACTION_START_MADNESS            = 14,
 };
 
 enum Other
@@ -357,6 +370,8 @@ enum Other
     DATA_DESTROY_PLATFORM   = 2,
     DATA_CURRENT_PLATFORM   = 3,
     DATA_METEOR_POINT       = 4,
+    DATA_SOLO_MADNESS       = 5,
+    DATA_MADNESS_INTRO      = 6,
 };
 
 enum Points
@@ -440,6 +455,8 @@ const Position blisteringPos[4] =
 const Position thrallPos = { -12128.3f, 12253.8f, 0.0451f, 0.0f }; // Thrall teleports here
 const Position deathwingPos = { -11903.9f, 11989.1f, -113.204f, 2.16421f };
 const Position deathwing2Pos = { -12063.5f, 12198.9f, -13.04f, 2.16421f };
+const Position soloDeathwingHeadPos = { -12077.0f, 12185.0f, -2.65f, 2.16421f };
+const Position soloBloodMergePos = { -12079.0f, 12180.0f, -2.65f, 0.0f };
 
 const Position alexstraszaPos = { -11957.3f, 12338.3f, 38.9364f, 5.06145f };
 const Position nozdormuPos = { -12093.8f, 12312.0f, 43.228f, 5.42797f };
@@ -476,8 +493,131 @@ const Position outroPos[6] =
 
 enum Menus
 {
+    GOSSIP_MENU_MADNESS_INTRO = 13294,
     GOSSIP_MENU_MADNESS_START = 13295
 };
+
+enum MadnessIntroStage
+{
+    MADNESS_INTRO_AVAILABLE,
+    MADNESS_INTRO_PLAYING,
+    MADNESS_PULL_AVAILABLE,
+    MADNESS_PULL_STARTED,
+};
+
+namespace
+{
+    constexpr float SoloLimbCombatReach = 30.0f;
+    constexpr float SoloLimbBoundingRadius = 7.0f;
+    constexpr uint32 SoloDeathwingJawDisplay = 39947;
+    constexpr uint16 DeathwingSlumpAnimKit = 1705; // Slump (106708), cast visual kit 22239
+    constexpr float SoloDeathwingVisibilityDistance = 400.0f;
+    constexpr uint32 SoloDeathwingSlumpDelay = 2500;
+    constexpr float SoloDeathwingHeadCombatReach = 35.0f;
+    constexpr float SoloDeathwingHeadBoundingRadius = 10.0f;
+    constexpr uint32 SoloMadnessUntargetableFlags = UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NON_ATTACKABLE_2 |
+        UNIT_FLAG_NOT_ATTACKABLE_1 | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_IMMUNE_TO_PC;
+    constexpr uint32 SoloBloodWaveDuration = 16000;
+    constexpr float SoloBloodWalkSpeedRate = 1.4f;
+    constexpr float SoloBloodHealDistance = 3.0f;
+    constexpr float ElementiumBlastFullDamageRadius = 12.0f;
+    constexpr float SoloBoltApproachDistance = 36.0f;
+    constexpr float SoloBoltApproachHeight = 9.0f;
+    constexpr float SoloBoltFlightSpeed = 4.0f;
+    constexpr float SoloBoltImpactTolerance = 1.5f;
+    constexpr uint32 SoloBoltImpactDelay = 150;
+    constexpr uint32 SoloBoltDefaultGroundInterval = 2000;
+    constexpr uint32 SoloBoltGroundLifetime = 12000;
+
+    // Inactive SpellEffect.dbc slots keep the solo tuning separate from group spell effects.
+    constexpr SpellEffIndex SoloNormalDamageSlot = EFFECT_3;
+    constexpr SpellEffIndex SoloHeroicDamageSlot = EFFECT_4;
+    constexpr SpellEffIndex SoloNozdormuBoltDamageSlot = EFFECT_5;
+    constexpr SpellEffIndex SoloBoltFullDamageRadiusSlot = EFFECT_6;
+    constexpr SpellEffIndex SoloBoltMaxDamageRadiusSlot = EFFECT_7;
+    constexpr SpellEffIndex SoloBoltGroundPercentSlot = EFFECT_6;
+    constexpr SpellEffIndex SoloBoltGroundIntervalSlot = EFFECT_7;
+    constexpr SpellEffIndex SoloCorruptedBloodDamageStepSlot = EFFECT_5;
+    constexpr SpellEffIndex SoloCorruptedBloodHealthStepSlot = EFFECT_6;
+    constexpr SpellEffIndex SoloCongealingBloodHealSlot = EFFECT_3;
+
+    bool IsOnMadnessFinalPlatform(WorldObject const& actor)
+    {
+        if (std::abs(actor.GetPositionZ() - soloDeathwingHeadPos.GetPositionZ()) > 8.0f)
+            return false;
+
+        uint8 const ground = GetGround(&actor);
+        return ground == 3 || (!ground && actor.GetExactDist(soloDeathwingHeadPos) <= 12.0f);
+    }
+
+    Position GetSoloBoltApproachPosition(uint8 platform)
+    {
+        Position const& impact = boltPos[platform];
+        Position const& origin = boltPos[0];
+        float const angle = impact.GetAbsoluteAngle(origin.GetPositionX(), origin.GetPositionY());
+        return { impact.GetPositionX() + std::cos(angle) * SoloBoltApproachDistance,
+            impact.GetPositionY() + std::sin(angle) * SoloBoltApproachDistance,
+            impact.GetPositionZ() + SoloBoltApproachHeight, impact.GetOrientation() };
+    }
+
+    int32 GetMadnessSoloSetting(SpellInfo const& spell, SpellEffIndex slot)
+    {
+        SpellEffectInfo const& setting = spell.Effects[slot];
+        return !setting.IsEffect() && setting.BasePoints > 0 ? setting.BasePoints : 0;
+    }
+
+    int32 ApplyMadnessDamageTakenModifiers(Spell const& spell, Unit const& target, int32 originalDamage, int32 baseDamage)
+    {
+        // The core applies damage-taken auras and AoE avoidance before OnHit.
+        if (Spell::TargetInfo const* info = spell.GetTargetInfo(target.GetGUID()); info && info->unmitigatedDamage > 0)
+            return int32(int64(baseDamage) * originalDamage / info->unmitigatedDamage);
+
+        return baseDamage;
+    }
+
+    Player* GetMadnessPlayer(WorldObject const& actor)
+    {
+        Player* observer = nullptr;
+        for (auto const& reference : actor.GetMap()->GetPlayers())
+            if (Player* player = reference.GetSource(); player && player->IsAlive())
+            {
+                if (!player->IsGameMaster())
+                    return player;
+                observer = player;
+            }
+        return observer;
+    }
+
+    bool IsSoloMadnessMap(Map const* map)
+    {
+        if (map->GetDifficulty() != RAID_DIFFICULTY_10MAN_NORMAL && map->GetDifficulty() != RAID_DIFFICULTY_10MAN_HEROIC)
+            return false;
+
+        uint32 players = 0;
+        uint32 observers = 0;
+        for (auto const& reference : map->GetPlayers())
+            if (Player* player = reference.GetSource())
+            {
+                if (player->IsGameMaster())
+                    ++observers;
+                else
+                    ++players;
+            }
+        return players == 1 || (players == 0 && observers == 1);
+    }
+
+    Creature* GetSoloMadnessBoss(WorldObject& actor)
+    {
+        if (actor.GetMapId() != 967)
+            return nullptr;
+
+        if (InstanceScript* instance = actor.GetInstanceScript())
+            if (Creature* boss = ObjectAccessor::GetCreature(actor, instance->GetGuidData(DATA_DEATHWING)))
+                if (boss->GetEntry() == NPC_DEATHWING && boss->AI()->GetData(DATA_SOLO_MADNESS))
+                    return boss;
+        return nullptr;
+    }
+}
 
 class boss_madness_of_deathwing : public CreatureScript
 {
@@ -534,6 +674,11 @@ class boss_madness_of_deathwing : public CreatureScript
 
             void IsSummonedBy(Unit* /*summoner*/) override
             {
+                _soloMode = IsSoloMadnessMap(me->GetMap());
+                // Slump packets use the body's visibility range. Ysera's platform is outside the default range.
+                if (_soloMode && me->GetVisibilityRange() < SoloDeathwingVisibilityDistance)
+                    me->SetCustomVisibilityDistance(SoloDeathwingVisibilityDistance, false);
+
                 instance->SetBossState(DATA_MADNESS, IN_PROGRESS);
                 events.ScheduleEvent(EVENT_BERSERK, 900000);
                 events.ScheduleEvent(EVENT_SPAWN_LIMBS_1, 1);
@@ -545,6 +690,13 @@ class boss_madness_of_deathwing : public CreatureScript
                 BossAI::JustSummoned(summon);
                 if (me->HasAura(SPELL_BERSERK))
                     summon->CastSpell(summon, SPELL_BERSERK, true);
+            }
+
+            void SummonedCreatureDespawn(Creature* summon) override
+            {
+                if (_soloMode && summon->GetEntry() == NPC_DEATHWING_1 && summon->IsAlive())
+                    instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, summon);
+                BossAI::SummonedCreatureDespawn(summon);
             }
 
             void SetData(uint32 type, uint32 data) override
@@ -565,31 +717,45 @@ class boss_madness_of_deathwing : public CreatureScript
                     return m_destroyed_platform;
                 else if (type == DATA_CURRENT_PLATFORM)
                     return m_current_platform;
+                else if (type == DATA_SOLO_MADNESS)
+                    return _soloMode;
 
                 return 0;
             }
 
+            void DoAction(int32 action) override
+            {
+                if (!_soloMode)
+                    return;
+
+                if (action == ACTION_SOLO_UNLOCK_LIMB)
+                {
+                    if (Creature* limb = GetLimbTentacleAtPlatform(m_current_platform))
+                        limb->AI()->DoAction(ACTION_SOLO_UNLOCK_LIMB);
+                }
+                else if (action == ACTION_SOLO_COMPLETE_PLATFORM)
+                {
+                    me->ModifyHealth(-int32(me->CountPctFromMaxHealth(20)));
+                    events.CancelEvent(EVENT_SOLO_PLATFORM_ABILITY);
+                    summons.DespawnEntry(NPC_MUTATED_CORRUPTION);
+                    summons.DespawnEntry(NPC_ELEMENTIUM_BOLT);
+                    summons.DespawnEntry(NPC_CORRUPTING_PARASITE);
+                    summons.DespawnEntry(NPC_REGENERAIVE_BLOOD);
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_CORRUPTING_PARASITE_AURA);
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_CORRUPTING_PARASITE_DMG);
+                    FinishPlatform();
+                }
+            }
+
             void SpellHit(Unit* /*caster*/, const SpellInfo* spell) override
             {
-                if (spell->Id == SPELL_AGONIZING_PAIN)
-                {
-                    me->InterruptNonMeleeSpells(true);
-                    events.CancelEvent(EVENT_CATACLYSM);
-                    events.CancelEvent(EVENT_ELEMENTIUM_BOLT);
-
-                    if ((m_destroyed_platform & (1 << 1)) > 0 && 
-                        (m_destroyed_platform & (1 << 2)) > 0 &&
-                        (m_destroyed_platform & (1 << 3)) > 0 &&
-                        (m_destroyed_platform & (1 << 4)) > 0)
-                        events.ScheduleEvent(EVENT_SLUMP_1, 5000);
-                    else
-                        events.ScheduleEvent(EVENT_ASSAULT_ASPECTS, 7000);
-                }
+                if (!_soloMode && spell->Id == SPELL_AGONIZING_PAIN)
+                    FinishPlatform();
             }
 
             void UpdateAI(uint32 diff) override
             {
-                if (!UpdateVictim())
+                if (!_soloMode && !UpdateVictim())
                     return;
 
                 events.Update(diff);
@@ -647,13 +813,33 @@ class boss_madness_of_deathwing : public CreatureScript
                             events.ScheduleEvent(EVENT_ASSAULT_ASPECTS, 2000);
                             break;
                         case EVENT_ASSAULT_ASPECTS:
-                            Talk(ANN_ASSAULT_ASPECTS);
-                            DoCastAOE(SPELL_ASSAULT_ASPECTS);
+                            if (_soloMode)
+                            {
+                                Player* player = GetMadnessPlayer(*me);
+                                uint8 const platform = player ? GetGround(player) : 0;
+                                if (platform && !(m_destroyed_platform & (1 << platform)))
+                                {
+                                    Talk(ANN_ASSAULT_ASPECTS);
+                                    SetData(DATA_ASSAULT_PLATFORM, platform);
+                                }
+                                else
+                                    events.ScheduleEvent(EVENT_ASSAULT_ASPECTS, 500);
+                            }
+                            else
+                            {
+                                Talk(ANN_ASSAULT_ASPECTS);
+                                DoCastAOE(SPELL_ASSAULT_ASPECTS);
+                            }
                             break;
                         case EVENT_ASSAULT_ASPECTS_1:
                         {
                             if (Creature* pTentacle = me->SummonCreature(NPC_MUTATED_CORRUPTION, mutatedcorruptionPos[m_current_platform - 1]))
+                            {
+                                _mutatedCorruption = pTentacle->GetGUID();
                                 DoZoneInCombat(pTentacle, 200.0f);
+                            }
+                            else
+                                DoAction(ACTION_SOLO_UNLOCK_LIMB);
 
                             switch (m_current_platform)
                             {
@@ -705,16 +891,40 @@ class boss_madness_of_deathwing : public CreatureScript
                             if (Creature* pAspect = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_NOZDORMU_DRAGON)))
                                 pAspect->AI()->DoAction(ACTION_TIME_ZONE);
 
-                            events.ScheduleEvent(EVENT_ELEMENTIUM_BOLT, m_isFirst ? (40500 - 10000) : (55500 - 10000));
-                            events.ScheduleEvent(EVENT_CATACLYSM, m_isFirst ? (115500 - 10000) : (130500 - 10000));
+                            if (_soloMode)
+                            {
+                                events.ScheduleEvent(EVENT_ELEMENTIUM_BOLT, IsHeroic() && m_current_platform == 2 ? 15000 : 22000);
+                                events.ScheduleEvent(EVENT_CATACLYSM, IsHeroic() ? 55000 : 45000);
+                                events.ScheduleEvent(EVENT_HEMORRHAGE, m_current_platform == 4 ? 12000 : 18000);
+                                if (IsHeroic() && (m_current_platform == 1 || m_current_platform == 3))
+                                    events.ScheduleEvent(EVENT_SOLO_PLATFORM_ABILITY, 12000);
+                            }
+                            else
+                            {
+                                events.ScheduleEvent(EVENT_ELEMENTIUM_BOLT, m_isFirst ? (40500 - 10000) : (55500 - 10000));
+                                events.ScheduleEvent(EVENT_CATACLYSM, m_isFirst ? (115500 - 10000) : (130500 - 10000));
+                            }
 
                             m_isFirst = false;
                             break;
                         }
                         case EVENT_ELEMENTIUM_BOLT:
-                            DoCast(me, SPELL_ELEMENTIUM_BOLT);
+                            if (_soloMode)
+                            {
+                                me->SummonCreature(NPC_ELEMENTIUM_BOLT, GetSoloBoltApproachPosition(m_current_platform), TEMPSUMMON_TIMED_DESPAWN, 35s);
+                                if (IsHeroic() && m_current_platform == 2)
+                                    events.ScheduleEvent(EVENT_ELEMENTIUM_BOLT, 30000);
+                            }
+                            else
+                                DoCast(me, SPELL_ELEMENTIUM_BOLT);
                             Talk(ANN_ELEMENTIUM_BOLT);
                             Talk(SAY_DEATHWING_BOLT);
+                            break;
+                        case EVENT_SOLO_PLATFORM_ABILITY:
+                            CastSoloPlatformAbility();
+                            break;
+                        case EVENT_HEMORRHAGE:
+                            SpawnSoloRegenerativeBlood();
                             break;
                         case EVENT_CATACLYSM:
                         {
@@ -761,20 +971,50 @@ class boss_madness_of_deathwing : public CreatureScript
                             break;
                         }
                         case EVENT_SLUMP_1:
-                            me->SetFacingTo(deathwingPos.GetOrientation());
                             Talk(SAY_DEATHWING_PHASE);
                             Talk(ANN_SECOND_PHASE);
-                            DoCast(SPELL_SLUMP_1);
+                            if (_soloMode)
+                            {
+                                // Keep the body at its original anchor and play the kit on the body actor.
+                                me->SetCanFly(false);
+                                me->SetAnimTier(AnimTier::Ground);
+                                if (sAnimKitStore.LookupEntry(DeathwingSlumpAnimKit))
+                                    me->PlayOneShotAnimKitId(DeathwingSlumpAnimKit);
+                                else
+                                    DoCast(me, SPELL_SLUMP_1, true);
+                            }
+                            else
+                            {
+                                me->SetFacingTo(deathwingPos.GetOrientation());
+                                DoCast(SPELL_SLUMP_1);
+                            }
                             if (Creature* pThrall = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_THRALL_MADNESS)))
                                 pThrall->AI()->DoAction(ACTION_SECOND_PHASE);
-                            events.ScheduleEvent(EVENT_SLUMP_2, 700);
+                            events.ScheduleEvent(EVENT_SLUMP_2, _soloMode ? SoloDeathwingSlumpDelay : 700);
                             break;
                         case EVENT_SLUMP_2:
-                            if (Creature* pDeathwing = me->SummonCreature(NPC_DEATHWING_1, deathwing2Pos))
+                            if (_soloMode && !me->HasAura(SPELL_SLUMP_1))
+                            {
+                                // The aura carries the persistent state kit for players who arrive after the one-shot.
+                                if (!me->AddAura(SPELL_SLUMP_1, me))
+                                    me->SetEmoteState(EMOTE_STATE_CUSTOM_SPELL_02);
+                            }
+                            if (Creature* pDeathwing = me->SummonCreature(NPC_DEATHWING_1, _soloMode ? soloDeathwingHeadPos : deathwing2Pos))
                             {
                                 pDeathwing->SetMaxHealth(me->GetMaxHealth());
                                 pDeathwing->SetHealth(me->GetHealth());
-                                pDeathwing->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
+                                if (_soloMode)
+                                {
+                                    // The full-size body supplies the visual; this model is the melee target.
+                                    pDeathwing->SetDisplayId(SoloDeathwingJawDisplay);
+                                    pDeathwing->SetFaction(me->GetFaction());
+                                    pDeathwing->SetIsCombatDisallowed(false);
+                                    pDeathwing->SetFloatValue(UNIT_FIELD_COMBAT_REACH, std::max(pDeathwing->GetCombatReach(), SoloDeathwingHeadCombatReach));
+                                    pDeathwing->SetFloatValue(UNIT_FIELD_BOUNDING_RADIUS, std::max(pDeathwing->GetFloatValue(UNIT_FIELD_BOUNDING_RADIUS), SoloDeathwingHeadBoundingRadius));
+                                    pDeathwing->RemoveFlag(UNIT_FIELD_FLAGS, SoloMadnessUntargetableFlags);
+                                }
+                                else
+                                    pDeathwing->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
                             }
                             break;
                         case EVENT_BERSERK:
@@ -809,36 +1049,93 @@ class boss_madness_of_deathwing : public CreatureScript
             }
 
         private:
+            bool _soloMode = false;
+            ObjectGuid _mutatedCorruption;
             ObjectGuid limbsGuids[4];
             uint8 m_current_platform;
             uint8 m_destroyed_platform;
             bool m_isFirst;
             uint32 m_chromaticChampionCreditCriteria;
 
+            void FinishPlatform()
+            {
+                me->InterruptNonMeleeSpells(true);
+                events.CancelEvent(EVENT_CATACLYSM);
+                events.CancelEvent(EVENT_ELEMENTIUM_BOLT);
+                events.CancelEvent(EVENT_HEMORRHAGE);
+                if ((m_destroyed_platform & 0x1E) == 0x1E)
+                {
+                    events.CancelEvent(EVENT_ASSAULT_ASPECTS);
+                    events.CancelEvent(EVENT_ASSAULT_ASPECTS_1);
+                    events.ScheduleEvent(EVENT_SLUMP_1, 5000);
+                }
+                else
+                    events.ScheduleEvent(EVENT_ASSAULT_ASPECTS, 7000);
+            }
+
+            void CastSoloPlatformAbility()
+            {
+                Player* player = GetMadnessPlayer(*me);
+                if (!player || GetGround(player) != m_current_platform)
+                {
+                    events.ScheduleEvent(EVENT_SOLO_PLATFORM_ABILITY, 1000);
+                    return;
+                }
+
+                switch (m_current_platform)
+                {
+                    case 1:
+                        if (Creature* corruption = ObjectAccessor::GetCreature(*me, _mutatedCorruption); corruption && corruption->IsAlive())
+                            corruption->SummonCreature(NPC_CRUSH_TARGET, *player, TEMPSUMMON_TIMED_DESPAWN, 6s);
+                        events.ScheduleEvent(EVENT_SOLO_PLATFORM_ABILITY, 15000);
+                        break;
+                    case 3:
+                        CastSoloParasite(player);
+                        events.ScheduleEvent(EVENT_SOLO_PLATFORM_ABILITY, 32000);
+                        break;
+                }
+            }
+
+            void SpawnSoloRegenerativeBlood()
+            {
+                if (!m_current_platform || m_current_platform > 4)
+                    return;
+
+                Player* player = GetMadnessPlayer(*me);
+                if (!player || GetGround(player) != m_current_platform)
+                {
+                    events.ScheduleEvent(EVENT_HEMORRHAGE, 1000);
+                    return;
+                }
+
+                Talk(ANN_HEMMORHAGE);
+                for (float offset : { -2.0f, 0.0f, 2.0f })
+                {
+                    Position spawn = hemorrhagePos[m_current_platform - 1];
+                    spawn.Relocate(spawn.GetPositionX() + offset, spawn.GetPositionY());
+                    if (Creature* blood = me->SummonCreature(NPC_REGENERAIVE_BLOOD, spawn))
+                        DoZoneInCombat(blood, 120.0f);
+                }
+                events.ScheduleEvent(EVENT_HEMORRHAGE, 32000);
+            }
+
+            void CastSoloParasite(Player* player)
+            {
+                me->CastSpell(player, SPELL_CORRUPTING_PARASITE_AURA, true);
+                me->CastSpell(player, SPELL_CORRUPTING_PARASITE_DMG, true);
+                if (Creature* parasite = me->SummonCreature(NPC_CORRUPTING_PARASITE, *player, TEMPSUMMON_TIMED_DESPAWN, 25s))
+                {
+                    parasite->EnterVehicle(player, -1, true);
+                    parasite->ApplyPercentModFloatValue(OBJECT_FIELD_SCALE, -70.0f, true);
+                }
+            }
+
             Creature* GetLimbTentacleAtPlatform(uint8 platform)
             {
-                if (platform == 1 || platform == 4)
-                {
-                    std::list<Creature*> creatures;
-                    me->GetCreatureListWithEntryInGrid(creatures, NPC_WING_TENTACLE, 500.0f);
-                    if (!creatures.empty())
-                    {
-                        for (std::list<Creature*>::const_iterator itr = creatures.begin(); itr != creatures.end(); ++itr)
-                            if ((*itr)->IsAlive())
-                            {
-                                if (platform == 1 && (*itr)->GetPositionY() > 12200.0f)
-                                    return (*itr);
-                                else if (platform == 4 && (*itr)->GetPositionY() < 12200.0f)
-                                    return (*itr);
-                            }
-                    }
-                }
-                else if (platform == 2)
-                    return me->FindNearestCreature(NPC_ARM_TENTACLE_1, 500.0f, true);
-                else if (platform == 3)
-                    return me->FindNearestCreature(NPC_ARM_TENTACLE_2, 500.0f, true);
-
-                return NULL;
+                if (platform >= 1 && platform <= 4)
+                    if (Creature* limb = ObjectAccessor::GetCreature(*me, limbsGuids[platform - 1]); limb && limb->IsAlive())
+                        return limb;
+                return nullptr;
             }
         };
 
@@ -853,73 +1150,51 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
     public:
         npc_dragon_soul_thrall_1() : CreatureScript("npc_dragon_soul_thrall_1") { }
 
-        bool OnGossipHello(Player* player, Creature* creature) override
+        static bool CanUseMadnessGossip(Player* player, Creature* creature)
         {
-            if (player->IsInCombat())
+            InstanceScript* instance = creature->GetInstanceScript();
+            if (!instance || player->IsInCombat() || instance->IsEncounterInProgress() ||
+                instance->GetBossState(DATA_SPINE) != DONE || instance->GetBossState(DATA_MADNESS) == DONE)
+                return false;
+
+            if (!instance->instance->IsHeroic())
                 return true;
 
-            if (InstanceScript* instance = creature->GetInstanceScript())
-            {
-                if (instance->IsEncounterInProgress())
-                    return true;
+            Player* leader = player;
+            if (Group* group = player->GetGroup())
+                leader = ObjectAccessor::GetPlayer(*player, group->GetLeaderGUID());
 
-                if (instance->GetBossState(DATA_SPINE) != DONE ||
-                    instance->GetBossState(DATA_MADNESS) == IN_PROGRESS ||
-                    instance->GetBossState(DATA_MADNESS) == DONE)
-                    return true;
-
-                if (instance->instance->IsHeroic())
-                {
-                    if (Group* group = player->GetGroup())
-                    {
-                        Player* leader = ObjectAccessor::GetPlayer(*player, group->GetLeaderGUID());
-                        if (!leader || !leader->HasAchieved(6115))
-                            return true;
-                    }
-                    else if (!player->HasAchieved(6115))
-                        return true;
-                }
-
-                player->ADD_GOSSIP_ITEM_DB(player->GetDefaultGossipMenuForSource(creature), 0, GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + 1);
-                player->SEND_GOSSIP_MENU(player->GetGossipTextId(creature), creature->GetGUID());
-                
-                return true;
-            }
-            return false;
+            return leader && leader->HasAchieved(6115);
         }
 
-        bool OnGossipSelect(Player* player, Creature* creature, uint32 /*sender*/, uint32 action) override
+        bool OnGossipHello(Player* player, Creature* creature) override
         {
-            player->PlayerTalkClass->SendCloseGossip();
-
-            if (player->IsInCombat())
+            if (!CanUseMadnessGossip(player, creature))
                 return true;
 
-            if (InstanceScript* instance = creature->GetInstanceScript())
-            {
-                if (instance->IsEncounterInProgress())
-                    return true;
+            uint32 const stage = creature->AI()->GetData(DATA_MADNESS_INTRO);
+            if (stage != MADNESS_INTRO_AVAILABLE && stage != MADNESS_PULL_AVAILABLE)
+                return true;
 
-                if (instance->GetBossState(DATA_SPINE) != DONE ||
-                    instance->GetBossState(DATA_MADNESS) == IN_PROGRESS ||
-                    instance->GetBossState(DATA_MADNESS) == DONE)
-                    return true;
+            bool const ready = stage == MADNESS_PULL_AVAILABLE;
+            uint32 const menu = ready ? GOSSIP_MENU_MADNESS_START : GOSSIP_MENU_MADNESS_INTRO;
+            ClearGossipMenuFor(player);
+            InitGossipMenuFor(player, menu);
+            player->ADD_GOSSIP_ITEM_DB(menu, 0, GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + (ready ? 2 : 1));
+            player->SEND_GOSSIP_MENU(player->GetGossipTextId(menu, creature), creature->GetGUID());
+            return true;
+        }
 
-                if (instance->instance->IsHeroic())
-                {
-                    if (Group* group = player->GetGroup())
-                    {
-                        Player* leader = ObjectAccessor::GetPlayer(*player, group->GetLeaderGUID());
-                        if (!leader || !leader->HasAchieved(6115))
-                            return true;
-                    }
-                    else if (!player->HasAchieved(6115))
-                        return true;
-                }
+        bool OnGossipSelect(Player* player, Creature* creature, uint32 sender, uint32 action) override
+        {
+            player->PlayerTalkClass->SendCloseGossip();
+            if (sender != GOSSIP_SENDER_MAIN || !CanUseMadnessGossip(player, creature))
+                return true;
 
-                if (action == GOSSIP_ACTION_INFO_DEF + 1)
-                    creature->AI()->DoAction(ACTION_START_INTRO);
-            }
+            if (action == GOSSIP_ACTION_INFO_DEF + 1)
+                creature->AI()->DoAction(ACTION_START_INTRO);
+            else if (action == GOSSIP_ACTION_INFO_DEF + 2)
+                creature->AI()->DoAction(ACTION_START_MADNESS);
             return true;
         }
 
@@ -931,12 +1206,22 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
                 me->SetReactState(REACT_PASSIVE);
                 instance = me->GetInstanceScript();
                 chestSpawned = false;
-                m_combatStarted = false;
             }
 
             void Reset() override
             {
                 events.Reset();
+                if (_introStage == MADNESS_INTRO_PLAYING)
+                {
+                    _introStage = MADNESS_INTRO_AVAILABLE;
+                    me->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
+                }
+                else if (_introStage == MADNESS_PULL_STARTED && instance->GetBossState(DATA_MADNESS) == NOT_STARTED)
+                {
+                    _introStage = MADNESS_PULL_AVAILABLE;
+                    me->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
+                }
+
                 if (instance->GetBossState(DATA_MADNESS) != DONE)
                     events.ScheduleEvent(EVENT_TAKE_DRAGON_SOUL, 2000);
                 if (instance->GetBossState(DATA_MADNESS) == DONE)
@@ -948,15 +1233,28 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
                 }
             }
 
+            uint32 GetData(uint32 type) const override
+            {
+                return type == DATA_MADNESS_INTRO ? uint32(_introStage) : 0;
+            }
+
             void DoAction(int32 action) override
             {
                 switch (action)
                 {
                     case ACTION_START_INTRO:
-                        if (m_combatStarted)
+                        if (_introStage != MADNESS_INTRO_AVAILABLE)
                             return;
-                        m_combatStarted = true;
-                        events.ScheduleEvent(EVENT_MOVE_THRALL, 1000);
+                        _introStage = MADNESS_INTRO_PLAYING;
+                        me->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
+                        events.ScheduleEvent(EVENT_THRALL_INTRO, 1);
+                        break;
+                    case ACTION_START_MADNESS:
+                        if (_introStage != MADNESS_PULL_AVAILABLE)
+                            return;
+                        _introStage = MADNESS_PULL_STARTED;
+                        me->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
+                        events.ScheduleEvent(EVENT_MOVE_THRALL, 1);
                         break;
                     case ACTION_SECOND_PHASE:
                         events.ScheduleEvent(EVENT_ASPECTS_MOVE, 1000);
@@ -992,28 +1290,27 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
                             if (Creature* dSoul = me->FindNearestCreature(NPC_DRAGON_SOUL_MADNESS, 100.0f))
                                 dSoul->EnterVehicle(me, 0);
                             break;
-                        // intro event
                         case EVENT_SPAWN_CHEST:
                             instance->SetData(DATA_SPAWN_GREATER_CHEST, 0);
-                            events.ScheduleEvent(EVENT_THRALL_INTRO, 1000);
                             break;
+                        // intro event
                         case EVENT_THRALL_INTRO:
                             Talk(SAY_THRALL_INTRO);
-                            events.ScheduleEvent(EVENT_ALEXTRASZA_INTRO_1, 10000);
+                            events.ScheduleEvent(EVENT_ALEXSTRASZA_INTRO, 7200);
                             break;
-                        case EVENT_ALEXTRASZA_INTRO_1:
+                        case EVENT_ALEXSTRASZA_INTRO:
                             if (Creature* pAspect = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_ALEXSTRASZA_DRAGON)))
-                                pAspect->AI()->Talk(SAY_ALEXSTRASZA_INTRO_1);
-                            events.ScheduleEvent(EVENT_ALEXTRASZA_INTRO_2, 8000);
-                            break;
-                        case EVENT_ALEXTRASZA_INTRO_2:
-                            if (Creature* pAspect = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_ALEXSTRASZA_DRAGON)))
-                                pAspect->AI()->Talk(SAY_ALEXSTRASZA_INTRO_2);
-                            events.ScheduleEvent(EVENT_NOZDORMU_INTRO, 11000);
+                                pAspect->AI()->Talk(SAY_ALEXSTRASZA_INTRO);
+                            events.ScheduleEvent(EVENT_NOZDORMU_INTRO, 6000);
                             break;
                         case EVENT_NOZDORMU_INTRO:
                             if (Creature* pAspect = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_NOZDORMU_DRAGON)))
                                 pAspect->AI()->Talk(SAY_NOZDORMU_INTRO);
+                            events.ScheduleEvent(EVENT_INTRO_READY, 2500);
+                            break;
+                        case EVENT_INTRO_READY:
+                            _introStage = MADNESS_PULL_AVAILABLE;
+                            me->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
                             break;
                         case EVENT_MOVE_THRALL:
                             DoCast(me, SPELL_ASTRAL_RECALL);
@@ -1026,8 +1323,10 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
                                 pDeathwing->HandleEmoteCommand(EMOTE_ONESHOT_EMERGE);
                                 pDeathwing->AI()->DoZoneInCombat(pDeathwing, 500.0f);
                                 pDeathwing->AI()->Talk(SAY_DEATHWING_AGGRO);
+                                events.ScheduleEvent(EVENT_CHECK_PLAYERS, 5000);
                             }
-                            events.ScheduleEvent(EVENT_CHECK_PLAYERS, 5000);
+                            else
+                                ResetBattle();
                             break;
                         // battle
                         case EVENT_CHECK_PLAYERS:
@@ -1045,7 +1344,9 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
                             if (Creature* pAspect = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_ALEXSTRASZA_DRAGON)))
                             {
                                 pAspect->InterruptNonMeleeSpells(true);
-                                pAspect->GetMotionMaster()->MovePoint(0, aspectsMadness[0]);
+                                pAspect->SetCanFly(true);
+                                pAspect->SetDisableGravity(true);
+                                pAspect->GetMotionMaster()->MovePoint(0, aspectsMadness[0], false);
                                 pAspect->SetHomePosition(aspectsMadness[0]);
                             }
                             if (Creature* pAspect = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_NOZDORMU_DRAGON)))
@@ -1096,7 +1397,14 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
                             ResetBattle(true);
                             DoCastAOE(SPELL_THRALL_HOVER);
                             if (Creature* pDeathwing = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_DEATHWING)))
+                            {
+                                if (pDeathwing->AI()->GetData(DATA_SOLO_MADNESS))
+                                {
+                                    pDeathwing->RemoveAurasDueToSpell(SPELL_SLUMP_1);
+                                    pDeathwing->SetEmoteState(EMOTE_ONESHOT_NONE);
+                                }
                                 pDeathwing->CastSpell(pDeathwing, SPELL_SLUMP_2);
+                            }
                             events.ScheduleEvent(EVENT_THRALL_JUMP, 3000);
                             events.ScheduleEvent(RAND(EVENT_ALEXTRASZA_OUTRO,EVENT_NOZDORMU_OUTRO,EVENT_YSERA_OUTRO,EVENT_KALECGOS_OUTRO), 3000);
                             break;
@@ -1200,11 +1508,14 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
             {
                 events.Reset();
                 if (!done)
-                    m_combatStarted = false;
+                    _introStage = _introStage >= MADNESS_PULL_AVAILABLE ? MADNESS_PULL_AVAILABLE : MADNESS_INTRO_AVAILABLE;
 
                 if (instance)
                 {
                     instance->SetBossState(DATA_MADNESS, (done ? DONE : NOT_STARTED));
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_CORRUPTING_PARASITE_AURA);
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_CORRUPTING_PARASITE_DMG);
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHRAPNEL_TARGET);
 
                     if (instance->GetBossState(DATA_MADNESS) != DONE)
                         me->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP | UNIT_NPC_FLAG_SPELLCLICK);
@@ -1218,6 +1529,7 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
                 DespawnCreatures(NPC_BLISTERING_TENTACLE);
                 DespawnCreatures(NPC_REGENERAIVE_BLOOD);
                 DespawnCreatures(NPC_ELEMENTIUM_BOLT);
+                DespawnCreatures(NPC_TAIL_TENTACLE);
                 DespawnCreatures(NPC_TIME_ZONE);
                 DespawnCreatures(NPC_DEATHWING_1);
                 DespawnCreatures(NPC_CONGEALING_BLOOD);
@@ -1230,7 +1542,9 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
                     if (Creature* pAspect = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_ALEXSTRASZA_DRAGON)))
                     {
                         pAspect->Respawn(true);
-                        pAspect->GetMotionMaster()->MovePoint(0, alexstraszaPos);
+                        pAspect->SetCanFly(true);
+                        pAspect->SetDisableGravity(true);
+                        pAspect->GetMotionMaster()->MovePoint(0, alexstraszaPos, false);
                         pAspect->SetHomePosition(alexstraszaPos);
                         pAspect->AddAura(SPELL_ALEXSTRASZA_PRESENCE, pAspect);
                         pAspect->AddAura(52455, pAspect);
@@ -1277,7 +1591,7 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
             EventMap events;
             InstanceScript* instance;
             bool chestSpawned;
-            bool m_combatStarted;
+            MadnessIntroStage _introStage = MADNESS_INTRO_AVAILABLE;
 
             void DespawnCreatures(uint32 entry)
             {
@@ -1293,6 +1607,10 @@ class npc_dragon_soul_thrall_1 : public CreatureScript
 
             bool CheckPlayers()
             {
+                if (GetSoloMadnessBoss(*me))
+                    if (Player* player = GetMadnessPlayer(*me))
+                        return me->IsWithinDistInMap(player, 500.0f);
+
                 Player* player = NULL;
                 AnyLivePlayerNoGmCheck check(me, 500.0f);
                 Trinity::PlayerSearcher<AnyLivePlayerNoGmCheck> searcher(me, player, check);
@@ -1373,6 +1691,9 @@ class npc_madness_of_deathwing_mutated_corruption : public CreatureScript
 
             void JustEngagedWith(Unit* /*who*/) override
             {
+                if (GetSoloMadnessBoss(*me))
+                    return;
+
                 m_first = true;
                 events.ScheduleEvent(EVENT_CRUSH, urand(10000, 15000));
                 events.ScheduleEvent(EVENT_IMPALE, 12000);
@@ -1381,6 +1702,8 @@ class npc_madness_of_deathwing_mutated_corruption : public CreatureScript
             
             void JustDied(Unit* /*killer*/) override
             {
+                if (Creature* boss = GetSoloMadnessBoss(*me))
+                    boss->AI()->DoAction(ACTION_SOLO_UNLOCK_LIMB);
                 me->DespawnOrUnsummon(2000);
             }
 
@@ -1542,20 +1865,23 @@ class npc_madness_of_deathwing_limb_tentacle : public CreatureScript
                 events.Reset();
                 phase = 0;
                 tentacles = 0;
-                m_current_platform = 0;
             }
 
             void JustEngagedWith(Unit* /*who*/) override
             {
                 phase = 0;
                 tentacles = 0;
-                m_current_platform = 0;
             }
 
             void SetData(uint32 type, uint32 data) override
             {
                 if (type == DATA_CURRENT_PLATFORM)
+                {
                     m_current_platform = data;
+                    _soloMode = GetSoloMadnessBoss(*me) != nullptr;
+                    if (_soloMode)
+                        SetSoloLimbHitbox();
+                }
             }
 
             void JustSummoned(Creature* summon) override
@@ -1576,6 +1902,16 @@ class npc_madness_of_deathwing_limb_tentacle : public CreatureScript
 
             void DoAction(int32 action) override
             {
+                if (_soloMode)
+                {
+                    if (action == ACTION_SOLO_UNLOCK_LIMB)
+                    {
+                        _soloUnlocked = true;
+                        SetSoloLimbHitbox();
+                    }
+                    return;
+                }
+
                 if (action == ACTION_ASSAULT_ASPECTS_FIRST)
                 {
                     events.ScheduleEvent(EVENT_ASSAULT_ASPECTS, 100);
@@ -1630,7 +1966,13 @@ class npc_madness_of_deathwing_limb_tentacle : public CreatureScript
                     }
                 }
 
-                DoCastAOE(SPELL_AGONIZING_PAIN, true);
+                if (_soloMode)
+                {
+                    if (Creature* boss = GetSoloMadnessBoss(*me))
+                        boss->AI()->DoAction(ACTION_SOLO_COMPLETE_PLATFORM);
+                }
+                else
+                    DoCastAOE(SPELL_AGONIZING_PAIN, true);
 
                 DespawnCreatures(NPC_TIME_ZONE);
                 DespawnCreatures(NPC_TIME_ZONE_TARGET);
@@ -1639,8 +1981,30 @@ class npc_madness_of_deathwing_limb_tentacle : public CreatureScript
                 me->DespawnOrUnsummon(2000);
             }
 
+            void DamageTaken(Unit* attacker, uint32& damage) override
+            {
+                if (!_soloMode)
+                    return;
+
+                Player* player = attacker ? attacker->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+                if (!_soloUnlocked || (player && !IsOnLimbPlatform(*player)))
+                    damage = 0;
+            }
+
+            SpellMissInfo SpellHitResult(Unit* attacker, SpellInfo const* /*spell*/, Spell const* /*spellInstance*/) override
+            {
+                if (_soloMode && attacker)
+                    if (Player* player = attacker->GetCharmerOrOwnerPlayerOrPlayerItself())
+                        if (!_soloUnlocked || !IsOnLimbPlatform(*player))
+                            return SPELL_MISS_IMMUNE;
+                return SPELL_MISS_NONE;
+            }
+
             void UpdateAI(uint32 diff) override
             {
+                if (_soloMode)
+                    return;
+
                 if (!UpdateVictim())
                     return;
 
@@ -1712,6 +2076,25 @@ class npc_madness_of_deathwing_limb_tentacle : public CreatureScript
             uint8 phase;
             uint8 tentacles;
             uint8 m_current_platform;
+            bool _soloMode = false;
+            bool _soloUnlocked = false;
+
+            void SetSoloLimbHitbox()
+            {
+                // The limb's origin can be above the platform or behind the walkable edge.
+                me->SetFloatValue(UNIT_FIELD_COMBAT_REACH, std::max(me->GetCombatReach(), SoloLimbCombatReach));
+                me->SetFloatValue(UNIT_FIELD_BOUNDING_RADIUS, std::max(me->GetFloatValue(UNIT_FIELD_BOUNDING_RADIUS), SoloLimbBoundingRadius));
+                me->RemoveFlag(UNIT_FIELD_FLAGS, SoloMadnessUntargetableFlags);
+            }
+
+            bool IsOnLimbPlatform(Player const& player) const
+            {
+                if (!m_current_platform || m_current_platform > 4)
+                    return false;
+
+                uint8 const ground = GetGround(&player);
+                return ground == m_current_platform || (!ground && player.GetExactDist(blisteringPos[m_current_platform - 1]) <= 12.0f);
+            }
 
             void DespawnCreatures(uint32 entry)
             {
@@ -1953,6 +2336,9 @@ class npc_madness_of_deathwing_elementium_bolt : public CreatureScript
 
                 platform = summoner->ToCreature()->AI()->GetData(DATA_CURRENT_PLATFORM);
                 events.Reset();
+                _soloMode = GetSoloMadnessBoss(*me) != nullptr;
+                if (_soloMode && platform >= 1 && platform <= 4)
+                    BeginDescent();
             }
 
             void SpellHit(Unit* /*caster*/, const SpellInfo* spell) override
@@ -1960,34 +2346,60 @@ class npc_madness_of_deathwing_elementium_bolt : public CreatureScript
                 if (!platform)
                     return;
 
-                if (spell->Id == SPELL_ELEMENTIUM_METEOR_SCRIPT)
-                {
-                    // not offlike !!!
-                    //if (Creature* pTrigger = me->SummonCreature(NPC_CLAWK_MARK, boltPos[platform], TEMPSUMMON_TIMED_DESPAWN, 25000ms))
-                    //    pTrigger->AddAura(SPELL_ELEMENTIUM_METEOR_TARGET, pTrigger);
-                    if (Creature* pTrigger = me->SummonCreature(NPC_PLATFORM, boltPos[platform], TEMPSUMMON_TIMED_DESPAWN, 25000ms))
-                        pTrigger->AddAura(SPELL_ELEMENTIUM_METEOR_TARGET, pTrigger);
+                if (!_soloMode && spell->Id == SPELL_ELEMENTIUM_METEOR_SCRIPT)
+                    BeginDescent();
+            }
 
-                    me->GetMotionMaster()->MovePoint(DATA_METEOR_POINT, boltPos[platform]);
+            void BeginDescent()
+            {
+                Position const& impact = boltPos[platform];
+                if (Creature* trigger = me->SummonCreature(NPC_PLATFORM, impact, TEMPSUMMON_TIMED_DESPAWN, _soloMode ? 22s : 25s))
+                {
+                    trigger->AddAura(SPELL_ELEMENTIUM_METEOR_TARGET, trigger);
+                    _impactMarker = trigger->GetGUID();
                 }
+
+                if (_soloMode)
+                {
+                    // Point movement can use ground speed even when gravity is disabled.
+                    for (UnitMoveType speedType : { MOVE_WALK, MOVE_RUN, MOVE_FLIGHT })
+                        me->SetSpeed(speedType, SoloBoltFlightSpeed * me->GetSpeedRate(speedType) / me->GetSpeed(speedType), false);
+                }
+
+                me->GetMotionMaster()->MovePoint(DATA_METEOR_POINT, impact, !_soloMode);
             }
 
             void MovementInform(uint32 type, uint32 pointId) override
             {
-                if (type == POINT_MOTION_TYPE)
-                    if (pointId == DATA_METEOR_POINT)
+                if (type != POINT_MOTION_TYPE || pointId != DATA_METEOR_POINT)
+                    return;
+
+                if (_soloMode)
+                {
+                    Position const& impact = boltPos[platform];
+                    if (!_impacted && me->IsAlive() && me->GetExactDist2d(impact) <= SoloBoltImpactTolerance &&
+                        std::abs(me->GetPositionZMinusOffset() - impact.GetPositionZ()) <= SoloBoltImpactTolerance)
                     {
-                        DoCastAOE(SPELL_ELEMENTIUM_BLAST, true);
-                        DoCast(me, SPELL_ELEMENTIUM_METEOR_AURA, true);
-                        events.ScheduleEvent(EVENT_ELEMENTIUM_BOLT, 5000);
-                        me->SetFloatValue(UNIT_FIELD_BOUNDING_RADIUS, 0.39f);
-                        me->SetFloatValue(UNIT_FIELD_COMBAT_REACH, 1.f);
+                        _impacted = true;
+                        // Resolve the impact after point movement has completed.
+                        events.ScheduleEvent(EVENT_SOLO_BOLT_IMPACT, SoloBoltImpactDelay);
                     }
+                    return;
+                }
+
+                DoCastAOE(SPELL_ELEMENTIUM_BLAST, true);
+                DoCast(me, SPELL_ELEMENTIUM_METEOR_AURA, true);
+                me->SetFloatValue(UNIT_FIELD_BOUNDING_RADIUS, 0.39f);
+                me->SetFloatValue(UNIT_FIELD_COMBAT_REACH, 1.f);
+                events.ScheduleEvent(EVENT_ELEMENTIUM_BOLT, 5000);
             }
 
             void JustDied(Unit* /*killer*/) override
             {
                 events.Reset();
+                if (_soloMode)
+                    if (Creature* marker = ObjectAccessor::GetCreature(*me, _impactMarker))
+                        marker->DespawnOrUnsummon();
                 me->DespawnOrUnsummon(1000);
             }
 
@@ -1997,6 +2409,14 @@ class npc_madness_of_deathwing_elementium_bolt : public CreatureScript
 
                 switch (events.ExecuteEvent())
                 {
+                    case EVENT_SOLO_BOLT_IMPACT:
+                        DoCastAOE(SPELL_ELEMENTIUM_BLAST, true);
+                        StartSoloBoltGroundAura();
+                        break;
+                    case EVENT_SOLO_BOLT_GROUND_TICK:
+                        DealSoloBoltGroundDamage();
+                        events.ScheduleEvent(EVENT_SOLO_BOLT_GROUND_TICK, _groundTickInterval);
+                        break;
                     case EVENT_ELEMENTIUM_BOLT:
                         DoCastAOE(SPELL_ELEMENTIUM_BLAST, true);
                         events.ScheduleEvent(EVENT_ELEMENTIUM_BOLT, 5000);
@@ -2004,6 +2424,9 @@ class npc_madness_of_deathwing_elementium_bolt : public CreatureScript
                     default:
                         break;
                 }
+
+                if (_soloMode)
+                    return;
 
                 if (!isSlow && me->FindNearestCreature(NPC_TIME_ZONE, 15.0f, true))
                 {
@@ -2024,6 +2447,63 @@ class npc_madness_of_deathwing_elementium_bolt : public CreatureScript
             EventMap events;
             uint8 platform;
             bool isSlow;
+            bool _soloMode = false;
+            bool _impacted = false;
+            ObjectGuid _impactMarker;
+            uint32 _groundTickInterval = SoloBoltDefaultGroundInterval;
+
+            void StartSoloBoltGroundAura()
+            {
+                if (Aura* aura = me->AddAura(SPELL_ELEMENTIUM_METEOR_AURA, me))
+                {
+                    // Keep the aura visual and suppress the periodic spell cast implicated in the client crash.
+                    if (AuraEffect* effect = aura->GetEffect(EFFECT_0))
+                        effect->SetPeriodic(false);
+                    aura->SetMaxDuration(SoloBoltGroundLifetime);
+                    aura->SetDuration(SoloBoltGroundLifetime);
+                }
+
+                if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(SPELL_ELEMENTIUM_METEOR_AURA_DMG, GetDifficulty()))
+                    if (int32 interval = GetMadnessSoloSetting(*spell, SoloBoltGroundIntervalSlot))
+                        _groundTickInterval = uint32(interval);
+
+                me->DespawnOrUnsummon(SoloBoltGroundLifetime);
+                events.ScheduleEvent(EVENT_SOLO_BOLT_GROUND_TICK, _groundTickInterval);
+            }
+
+            void DealSoloBoltGroundDamage()
+            {
+                Player* player = GetMadnessPlayer(*me);
+                if (!player || !me->IsInMap(player) || !me->InSamePhase(player))
+                    return;
+
+                SpellInfo const* spell = sSpellMgr->GetSpellInfo(SPELL_ELEMENTIUM_METEOR_AURA_DMG, GetDifficulty());
+                if (!spell || player->IsImmunedToDamage(spell))
+                    return;
+
+                int32 const percent = GetMadnessSoloSetting(*spell, SoloBoltGroundPercentSlot);
+                int32 damage = percent ? player->CountPctFromMaxHealth(percent)
+                    : GetMadnessSoloSetting(*spell, IsHeroic() ? SoloHeroicDamageSlot : SoloNormalDamageSlot);
+                if (!damage)
+                    damage = spell->Effects[EFFECT_0].CalcValue(me);
+
+                if (damage <= 0)
+                    return;
+
+                // Report the ground damage without sending a spell cast for the landed bolt.
+                damage = player->SpellDamageBonusTaken(me, spell, EFFECT_0, damage, SPELL_DIRECT_DAMAGE);
+                if (spell->Effects[EFFECT_0].IsAffectedByAvoidance(false, me))
+                {
+                    damage = int32(damage * player->GetTotalAuraMultiplier(SPELL_AURA_MOD_AOE_DAMAGE_AVOIDANCE));
+                    damage = int32(damage * player->GetTotalAuraMultiplier(SPELL_AURA_MOD_CREATURE_AOE_DAMAGE_AVOIDANCE));
+                }
+
+                SpellNonMeleeDamage hit(me, player, SPELL_ELEMENTIUM_METEOR_AURA_DMG, spell->GetSchoolMask());
+                me->CalculateSpellDamageTaken(&hit, std::max(0, damage), spell);
+                me->DealDamageMods(player, hit.damage, &hit.absorb);
+                me->SendSpellNonMeleeDamageLog(&hit);
+                me->DealSpellDamage(&hit, true);
+            }
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -2067,9 +2547,10 @@ class npc_madness_of_deathwing_corrupting_parasite : public CreatureScript
             {
                 if (action == ACTION_PARASITIC_BACKSLASH)
                 {
-                    if (InstanceScript* instance = me->GetInstanceScript())
-                        if (Creature* alexstrasza = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_ALEXSTRASZA_DRAGON)))
-                            alexstrasza->AI()->DoAction(ACTION_CAUTERIZE_PARASITE);
+                    if (!GetSoloMadnessBoss(*me))
+                        if (InstanceScript* instance = me->GetInstanceScript())
+                            if (Creature* alexstrasza = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_ALEXSTRASZA_DRAGON)))
+                                alexstrasza->AI()->DoAction(ACTION_CAUTERIZE_PARASITE);
                         me->ApplyPercentModFloatValue(OBJECT_FIELD_SCALE, -70.0f, false);
                     events.ScheduleEvent(EVENT_UNSTABLE_CORRUPTION, 200);
                 }
@@ -2134,16 +2615,41 @@ class npc_madness_of_deathwing_deathwing : public CreatureScript
                 m_congealingBloodSpawned[2] = false;
                 m_congealingBloodSpawnsLeft = 0;
                 m_congealingBloodSpawnTargetGuid = ObjectGuid::Empty;
+                _soloBloodWaves = 0;
+                _soloBloodWindow = 0;
+                _soloShrapnelWindow = 0;
+                _finalPhaseStarted = false;
                 events.Reset();
+            }
+
+            void IsSummonedBy(Unit* /*summoner*/) override
+            {
+                _soloMode = GetSoloMadnessBoss(*me) != nullptr;
             }
 
             void JustEngagedWith(Unit* /*who*/) override
             {
-                events.ScheduleEvent(EVENT_ELEMENTIUM_FRAGMENT, 10500);
-                events.ScheduleEvent(EVENT_ELEMENTIUM_TERROR, 35500);
+                if (!_soloMode)
+                    StartFinalPhase();
+            }
+
+            void StartFinalPhase()
+            {
+                if (_finalPhaseStarted)
+                    return;
+
+                _finalPhaseStarted = true;
+                events.ScheduleEvent(EVENT_ELEMENTIUM_FRAGMENT, _soloMode ? 15000 : 10500);
+                events.ScheduleEvent(EVENT_ELEMENTIUM_TERROR, _soloMode ? 28000 : 35500);
                 events.ScheduleEvent(EVENT_CORRUPTED_BLOOD, 1000);
                 events.ScheduleEvent(EVENT_TIME_ZONE, 15000);
-                DoCastAOE(SPELL_CORRUPTED_BLOOD_STACKER);
+                if (_soloMode)
+                {
+                    instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
+                    DoCast(me, SPELL_CORRUPTED_BLOOD_STACKER, true);
+                }
+                else
+                    DoCastAOE(SPELL_CORRUPTED_BLOOD_STACKER);
                 if (Creature* dragon = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_ALEXSTRASZA_DRAGON)))
                     dragon->CastSpell(dragon, SPELL_ALEXSTRASZA_PRESENCE);
                 if (Creature* dragon = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_NOZDORMU_DRAGON)))
@@ -2166,14 +2672,29 @@ class npc_madness_of_deathwing_deathwing : public CreatureScript
                     summon->CastSpell(summon, SPELL_BERSERK, true);
             }
 
-            SpellMissInfo SpellHitResult(Unit* attacker, SpellInfo const* spell, Spell const* /*spellInstance*/) override
+            void JustDied(Unit* /*killer*/) override
             {
+                if (_soloMode)
+                    instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
+            }
+
+            SpellMissInfo SpellHitResult(Unit* attacker, SpellInfo const* /*spell*/, Spell const* /*spellInstance*/) override
+            {
+                if (_soloMode && attacker)
+                    if (Player* player = attacker->GetCharmerOrOwnerPlayerOrPlayerItself())
+                        return IsOnMadnessFinalPlatform(*player) ? SPELL_MISS_NONE : SPELL_MISS_EVADE;
+
                 return attacker && attacker->GetCharmerOrOwnerPlayerOrPlayerItself() && GetGround(attacker) != 3 ? SPELL_MISS_EVADE : SPELL_MISS_NONE;
             }
 
             void DamageTaken(Unit* attacker, uint32& damage) override
             {
-                if (attacker && GetGround(attacker) != 3)
+                WorldObject const* source = attacker;
+                if (_soloMode && attacker)
+                    if (Player* player = attacker->GetCharmerOrOwnerPlayerOrPlayerItself())
+                        source = player;
+
+                if (source && (_soloMode ? !IsOnMadnessFinalPlatform(*source) : GetGround(source) != 3))
                 {
                     damage = 0;
                     return;
@@ -2219,6 +2740,12 @@ class npc_madness_of_deathwing_deathwing : public CreatureScript
                         }
                         return;
                     }
+                    if (_soloMode)
+                    {
+                        if (damage)
+                            QueueSoloBlood(damage);
+                        return;
+                    }
                     if (!m_congealingBloodSpawned[0] && int64(me->GetHealth()) - damage < ceil(me->GetMaxHealth() * 0.05f))
                     {
                         m_congealingBloodSpawned[0] = true;
@@ -2248,7 +2775,7 @@ class npc_madness_of_deathwing_deathwing : public CreatureScript
 
             void HealReceived(Unit* /*healer*/, uint32& heal) override
             {
-                if (!isDead)
+                if (!isDead && !_soloMode)
                 {
                     if (m_congealingBloodSpawned[0] && int64(me->GetHealth()) + heal > ceil(me->GetMaxHealth() * 0.05f))
                         m_congealingBloodSpawned[0] = false;
@@ -2261,12 +2788,31 @@ class npc_madness_of_deathwing_deathwing : public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
+                Player* soloPlayer = nullptr;
+                if (_soloMode)
+                {
+                    if (isDead || instance->GetBossState(DATA_MADNESS) != IN_PROGRESS)
+                        return;
+
+                    soloPlayer = GetMadnessPlayer(*me);
+                    if (!soloPlayer || !IsOnMadnessFinalPlatform(*soloPlayer))
+                        return;
+
+                    if (!_finalPhaseStarted)
+                        StartFinalPhase();
+
+                    _soloBloodWindow -= std::min(diff, _soloBloodWindow);
+                    _soloShrapnelWindow -= std::min(diff, _soloShrapnelWindow);
+                }
+
                 events.Update(diff);
 
                 switch (events.ExecuteEvent())
                 {
                     case EVENT_CONGEALING_BLOOD:
-                        if (m_congealingBloodSpawnsLeft)
+                        if (_soloMode)
+                            SpawnSoloBloodWave();
+                        else if (m_congealingBloodSpawnsLeft)
                         {
                             if (Creature* target = instance->instance->GetCreature(m_congealingBloodSpawnTargetGuid))
                                 DoCast(target, SPELL_CONGEALING_BLOOD_SUMMON, true);
@@ -2275,6 +2821,11 @@ class npc_madness_of_deathwing_deathwing : public CreatureScript
                         }
                         break;
                     case EVENT_ELEMENTIUM_FRAGMENT:
+                        if (soloPlayer)
+                        {
+                            SpawnSoloFragment(soloPlayer);
+                            break;
+                        }
                         for (uint8 i = 0; i < RAID_MODE(3, 8); ++i)
                             DoCastAOE(SPELL_ELEMENTIUM_FRAGMENT_SUMMON, true);
                         me->RemoveAurasDueToSpell(SPELL_SHRAPNEL_TRIGGER_AURA);
@@ -2282,9 +2833,9 @@ class npc_madness_of_deathwing_deathwing : public CreatureScript
                         events.ScheduleEvent(EVENT_ELEMENTIUM_FRAGMENT, 90000);
                         break;
                     case EVENT_ELEMENTIUM_TERROR:
-                        for (uint8 i = 0; i < 2; ++i)
+                        for (uint8 i = 0; i < (_soloMode ? 1 : 2); ++i)
                             DoCastAOE(SPELL_ELEMENTIUM_TERROR_SUMMON, true);
-                        events.ScheduleEvent(EVENT_ELEMENTIUM_TERROR, 90000);
+                        events.ScheduleEvent(EVENT_ELEMENTIUM_TERROR, _soloMode ? (IsHeroic() ? 40000 : 52000) : 90000);
                         break;
                     case EVENT_CORRUPTED_BLOOD:
                         if (me->GetHealthPct() < 20 && me->GetPower(POWER_ALTERNATE_POWER) < 20 - ceil(me->GetHealthPct()))
@@ -2307,8 +2858,71 @@ class npc_madness_of_deathwing_deathwing : public CreatureScript
             bool m_congealingBloodSpawned[3];
             ObjectGuid m_congealingBloodSpawnTargetGuid;
             uint32 m_congealingBloodSpawnsLeft;
+            uint32 _soloBloodWindow = 0;
+            uint32 _soloShrapnelWindow = 0;
+            uint8 _soloBloodWaves = 0;
+            bool _soloMode = false;
+            bool _finalPhaseStarted = false;
 
             bool isDead;
+
+            void QueueSoloBlood(uint32 damage)
+            {
+                uint8 const previous = _soloBloodWaves;
+                uint32 const remainingHealth = me->GetHealth() - damage;
+                for (uint8 wave = 0; wave < 3; ++wave)
+                    if (!m_congealingBloodSpawned[wave] && remainingHealth <= me->CountPctFromMaxHealth(15 - 5 * wave))
+                    {
+                        m_congealingBloodSpawned[wave] = true;
+                        ++_soloBloodWaves;
+                    }
+
+                if (!previous && _soloBloodWaves)
+                    events.ScheduleEvent(EVENT_CONGEALING_BLOOD, 1500);
+            }
+
+            void SpawnSoloBloodWave()
+            {
+                if (!_soloBloodWaves)
+                    return;
+
+                uint32 const wait = std::max(_soloBloodWindow, _soloShrapnelWindow);
+                if (wait)
+                {
+                    events.ScheduleEvent(EVENT_CONGEALING_BLOOD, wait);
+                    return;
+                }
+
+                for (float offset : { -3.0f, -1.0f, 1.0f, 3.0f })
+                {
+                    Position spawn = jumpPos[4];
+                    spawn.Relocate(spawn.GetPositionX(), spawn.GetPositionY() + offset);
+                    me->SummonCreature(NPC_CONGEALING_BLOOD, spawn, TEMPSUMMON_TIMED_DESPAWN, std::chrono::milliseconds(SoloBloodWaveDuration));
+                }
+
+                _soloBloodWindow = SoloBloodWaveDuration;
+                if (--_soloBloodWaves)
+                    events.ScheduleEvent(EVENT_CONGEALING_BLOOD, SoloBloodWaveDuration + 1000);
+            }
+
+            void SpawnSoloFragment(Player* player)
+            {
+                if (_soloBloodWindow)
+                {
+                    events.ScheduleEvent(EVENT_ELEMENTIUM_FRAGMENT, _soloBloodWindow);
+                    return;
+                }
+
+                if (Creature* fragment = me->SummonCreature(NPC_ELEMENTIUM_FRAGMENT, blisteringPos[2], TEMPSUMMON_TIMED_DESPAWN, 20s))
+                {
+                    fragment->AI()->DoZoneInCombat(fragment, 120.0f);
+                    fragment->CastSpell(player, SPELL_SHRAPNEL_TARGET, true);
+                    fragment->CastSpell(player, SPELL_SHRAPNEL);
+                    _soloShrapnelWindow = 10000;
+                }
+
+                events.ScheduleEvent(EVENT_ELEMENTIUM_FRAGMENT, IsHeroic() ? 36000 : 50000);
+            }
 
             void SpawnCongealingBlood()
             {
@@ -2375,7 +2989,20 @@ class npc_madness_of_deathwing_congealing_blood : public CreatureScript
 
             void IsSummonedBy(Unit* summoner) override
             {
-                if (Creature* target = GetClosestCreatureWithEntry(summoner, NPC_CONGEALING_BLOOD_T, 40))
+                if (summoner && summoner->GetEntry() == NPC_DEATHWING_1 && GetSoloMadnessBoss(*me))
+                {
+                    _soloHead = summoner->GetGUID();
+                    me->SetFaction(summoner->GetFaction());
+                    me->SetIsCombatDisallowed(false);
+                    SetCombatMovement(false);
+                    me->RemoveFlag(UNIT_FIELD_FLAGS, SoloMadnessUntargetableFlags);
+                    me->SetWalk(true);
+                    me->SetSpeed(MOVE_WALK, SoloBloodWalkSpeedRate, true);
+                    me->GetMotionMaster()->MovePoint(POINT_CONGEALING_BLOOD_HEAL, soloBloodMergePos, false);
+                    return;
+                }
+
+                if (Creature* target = summoner ? GetClosestCreatureWithEntry(summoner, NPC_CONGEALING_BLOOD_T, 40) : nullptr)
                 {
                     Position pos = target->GetPosition();
                     me->GetMotionMaster()->MovePoint(POINT_CONGEALING_BLOOD_HEAL, pos);
@@ -2384,14 +3011,44 @@ class npc_madness_of_deathwing_congealing_blood : public CreatureScript
 
             void MovementInform(uint32 type, uint32 pointId) override
             {
-                if (type == POINT_MOTION_TYPE && pointId == POINT_CONGEALING_BLOOD_HEAL)
+                if (type != POINT_MOTION_TYPE || pointId != POINT_CONGEALING_BLOOD_HEAL || !me->IsAlive())
+                    return;
+
+                if (!_soloHead)
                 {
                     DoCastAOE(SPELL_CONGEALING_BLOOD_HEAL);
                     me->Kill(me);
                 }
+                else
+                    TryHealSoloHead();
             }
 
-            void UpdateAI(uint32 /*diff*/) override { }
+            void UpdateAI(uint32 /*diff*/) override
+            {
+                if (_soloHead)
+                    TryHealSoloHead();
+            }
+
+        private:
+            ObjectGuid _soloHead;
+            bool _merged = false;
+
+            void TryHealSoloHead()
+            {
+                if (_merged || !me->IsAlive() || me->GetExactDist(soloBloodMergePos) > SoloBloodHealDistance)
+                    return;
+
+                _merged = true;
+                if (InstanceScript* instance = me->GetInstanceScript(); instance && instance->GetBossState(DATA_MADNESS) == IN_PROGRESS)
+                    if (Unit* head = ObjectAccessor::GetUnit(*me, _soloHead); head && head->IsAlive())
+                        if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(SPELL_CONGEALING_BLOOD_HEAL, GetDifficulty()))
+                        {
+                            uint32 const amount = GetMadnessSoloSetting(*spell, SoloCongealingBloodHealSlot);
+                            me->HealBySpell(head, spell, amount ? amount : head->CountPctFromMaxHealth(2));
+                        }
+
+                me->DespawnOrUnsummon();
+            }
         };
         
         CreatureAI* GetAI(Creature* creature) const override
@@ -3086,10 +3743,29 @@ class spell_madness_of_deathwing_elementium_blast : public SpellScriptLoader
                 if (!GetCaster() || !GetHitUnit())
                     return;
 
-                float distance = GetCaster()->GetExactDist2d(GetHitUnit());
-                if (distance < 12.0f)
-                    distance = 12.0f;
-                SetHitDamage(int32(GetHitDamage() / (distance / 12.0f)));
+                float const distance = GetCaster()->GetExactDist2d(GetHitUnit());
+                int32 damage = GetHitDamage();
+                if (Creature* boss = GetSoloMadnessBoss(*GetCaster()); boss && GetHitUnit()->GetTypeId() == TYPEID_PLAYER && damage > 0)
+                {
+                    SpellInfo const& spell = *GetSpellInfo();
+                    bool const heroic = boss->GetMap()->IsHeroic();
+                    SpellEffIndex damageSlot = heroic ? SoloHeroicDamageSlot : SoloNormalDamageSlot;
+                    if (heroic && boss->AI()->GetData(DATA_CURRENT_PLATFORM) == 2)
+                        damageSlot = SoloNozdormuBoltDamageSlot;
+
+                    if (int32 baseDamage = GetMadnessSoloSetting(spell, damageSlot))
+                        damage = ApplyMadnessDamageTakenModifiers(*GetSpell(), *GetHitUnit(), damage, baseDamage);
+
+                    float const fullDamageRadius = GetMadnessSoloSetting(spell, SoloBoltFullDamageRadiusSlot);
+                    float const maxDamageRadius = GetMadnessSoloSetting(spell, SoloBoltMaxDamageRadiusSlot);
+                    if (fullDamageRadius > 0.0f && maxDamageRadius > fullDamageRadius)
+                    {
+                        float const falloff = std::clamp((maxDamageRadius - distance) / (maxDamageRadius - fullDamageRadius), 0.0f, 1.0f);
+                        SetHitDamage(int32(damage * falloff));
+                        return;
+                    }
+                }
+                SetHitDamage(int32(damage / (std::max(distance, ElementiumBlastFullDamageRadius) / ElementiumBlastFullDamageRadius)));
             }
 
             void Register() override
@@ -3459,6 +4135,120 @@ class spell_madness_of_deathwing_shrapnel : public SpellScriptLoader
         }
 };
 
+class spell_madness_of_deathwing_solo_damage : public SpellScript
+{
+    PrepareSpellScript(spell_madness_of_deathwing_solo_damage);
+
+    bool Load() override
+    {
+        return GetSpellInfo()->Id != SPELL_ELEMENTIUM_METEOR_AURA_DMG && GetSoloMadnessBoss(*GetCaster()) != nullptr;
+    }
+
+    void ScaleDamage()
+    {
+        Unit* target = GetHitUnit();
+        if (!target || target->GetTypeId() != TYPEID_PLAYER || GetHitDamage() <= 0)
+            return;
+
+        SpellInfo const& spell = *GetSpellInfo();
+        int32 damage = GetMadnessSoloSetting(spell, GetCaster()->GetMap()->IsHeroic() ? SoloHeroicDamageSlot : SoloNormalDamageSlot);
+        if (spell.Id == SPELL_CORRUPTED_BLOOD_DAMAGE)
+        {
+            if (!IsOnMadnessFinalPlatform(*target))
+            {
+                SetHitDamage(0);
+                return;
+            }
+
+            if (int32 healthStep = GetMadnessSoloSetting(spell, SoloCorruptedBloodHealthStepSlot); damage && healthStep)
+            {
+                int32 const healthLostInFinalPhase = int32(std::clamp(20.0f - GetCaster()->GetHealthPct(), 0.0f, 20.0f));
+                damage += (healthLostInFinalPhase / healthStep) * GetMadnessSoloSetting(spell, SoloCorruptedBloodDamageStepSlot);
+            }
+        }
+
+        if (damage)
+            SetHitDamage(ApplyMadnessDamageTakenModifiers(*GetSpell(), *target, GetHitDamage(), damage));
+    }
+
+    void Register() override
+    {
+        OnHit += SpellHitFn(spell_madness_of_deathwing_solo_damage::ScaleDamage);
+    }
+};
+
+class spell_madness_of_deathwing_degenerative_bite : public AuraScript
+{
+    PrepareAuraScript(spell_madness_of_deathwing_degenerative_bite);
+
+    bool Load() override
+    {
+        Unit* caster = GetCaster();
+        return caster && caster->GetEntry() == NPC_REGENERAIVE_BLOOD && GetSoloMadnessBoss(*caster);
+    }
+
+    void CalculateDamage(AuraEffect const* /*effect*/, float& amount, bool& /*canBeRecalculated*/)
+    {
+        SpellEffIndex const slot = GetUnitOwner()->GetMap()->IsHeroic() ? SoloHeroicDamageSlot : SoloNormalDamageSlot;
+        if (int32 damage = GetMadnessSoloSetting(*GetSpellInfo(), slot))
+            amount = damage;
+    }
+
+    void Register() override
+    {
+        DoEffectCalcAmount += AuraEffectCalcAmountFn(spell_madness_of_deathwing_degenerative_bite::CalculateDamage, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE);
+    }
+};
+
+class spell_madness_of_deathwing_spellweave : public SpellScript
+{
+    PrepareSpellScript(spell_madness_of_deathwing_spellweave);
+
+    bool Load() override
+    {
+        return GetSoloMadnessBoss(*GetCaster()) != nullptr;
+    }
+
+    void IncludePrimaryTarget(std::list<WorldObject*>& targets)
+    {
+        Unit* primary = GetExplTargetUnit();
+        if (primary && primary->IsAlive() && GetCaster()->IsValidAttackTarget(primary, GetSpellInfo()) &&
+            std::find(targets.begin(), targets.end(), primary) == targets.end())
+            targets.push_back(primary);
+    }
+
+    void ResolvePrimaryDamage()
+    {
+        Unit* target = GetHitUnit();
+        if (!target || target != GetExplTargetUnit() || !target->IsAlive() || GetHitResult() != SPELL_MISS_NONE || GetHitDamage() > 0)
+            return;
+
+        Unit* caster = GetCaster();
+        SpellInfo const* spell = GetSpellInfo();
+        if (!caster->IsValidAttackTarget(target, spell) || target->IsImmunedToDamage(spell) || target->IsImmunedToSpellEffect(spell, EFFECT_1))
+            return;
+
+        SpellEffectInfo const& damageEffect = spell->Effects[EFFECT_1];
+        int32 damage = damageEffect.CalcValue(caster);
+        if (damage <= 0)
+            return;
+
+        damage = caster->SpellDamageBonusDone(target, spell, EFFECT_1, damage, SPELL_DIRECT_DAMAGE);
+        damage = target->SpellDamageBonusTaken(caster, spell, EFFECT_1, damage, SPELL_DIRECT_DAMAGE);
+        if (damageEffect.IsAffectedByAvoidance(false, caster))
+            damage = int32(damage * target->GetTotalAuraMultiplier(SPELL_AURA_MOD_AOE_DAMAGE_AVOIDANCE));
+
+        SetHitDamage(std::max(0, damage));
+    }
+
+    void Register() override
+    {
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_madness_of_deathwing_spellweave::IncludePrimaryTarget,
+            EFFECT_1, TARGET_UNIT_DEST_AREA_ENEMY);
+        OnHit += SpellHitFn(spell_madness_of_deathwing_spellweave::ResolvePrimaryDamage);
+    }
+};
+
 class spell_madness_of_deathwing_dream : public SpellScriptLoader
 {
     public:
@@ -3523,5 +4313,8 @@ void AddSC_madness_of_deathwing()
     new spell_madness_of_deathwing_carrying_winds_script("spell_madness_of_deathwing_carrying_winds_script_6", 6);
     new spell_madness_of_deathwing_corrupted_blood_stacker();
     new spell_madness_of_deathwing_shrapnel();
+    RegisterSpellScript(spell_madness_of_deathwing_solo_damage);
+    RegisterSpellScript(spell_madness_of_deathwing_degenerative_bite);
+    RegisterSpellScript(spell_madness_of_deathwing_spellweave);
     new spell_madness_of_deathwing_dream();
 }
