@@ -31,6 +31,10 @@
 #include "GridNotifiersImpl.h"
 #include "Containers.h"
 #include "Pet.h"
+#include "Item.h"
+#include "DynamicObject.h"
+#include <algorithm>
+#include "TemporarySummon.h"
 #include "spell_common.h"
 #include "Random.h"
 
@@ -62,6 +66,18 @@ enum MageSpells
     SPELL_MAGE_INVOKERS_ENERGY                   = 116257,
     SPELL_MAGE_INVOCATION                        = 114003,
     SPELL_MAGE_GLYPH_OF_EVOCATION                = 56380,
+    SPELL_MAGE_BATTLEMAGE                        = 170120,
+    SPELL_MAGE_BATTLEMAGE_STANCE                 = 170121,
+    SPELL_MAGE_BATTLEMAGE_STRIKE                 = 170122,
+    SPELL_MAGE_RETIRED_GLACIAL_RUPTURE           = 170123,
+    SPELL_MAGE_BATTLEMAGE_PENDING                = 170124,
+    SPELL_MAGE_BATTLEMAGE_CHARGES                = 170125,
+    SPELL_MAGE_BATTLEMAGE_OFFHAND                = 170126,
+    SPELL_MAGE_GLACIAL_BLIZZARD                  = 170127,
+    SPELL_MAGE_GLACIAL_BLIZZARD_DAMAGE           = 170128,
+    SPELL_MAGE_GLACIAL_ICY_VEINS_HASTE           = 170129,
+    SPELL_MAGE_BLIZZARD                         = 10,
+    SPELL_MAGE_BLIZZARD_DAMAGE                  = 42208,
     SPELL_MAGE_BRAIN_FREEZE                      = 44549,
     SPELL_MAGE_BRAIN_FREEZE_TRIGGERED            = 57761,
     SPELL_MAGE_SLOW                              = 31589,
@@ -1083,6 +1099,445 @@ public:
     }
 };
 
+static void StoreMageIcicle(Unit& mage, Unit& target, int32 damage)
+{
+    for (int32 i = 0; i < 5; ++i)
+    {
+        if (mage.HasAura(SPELL_MAGE_ICICLE_STORE + i))
+        {
+            // If all icicles are stored, fire last and replace it with new
+            if (i != 4)
+                continue;
+
+            if (AuraEffect const* icicle = mage.GetAuraEffect(SPELL_MAGE_ICICLE_STORE, EFFECT_0))
+            {
+                int32 amount = icicle->GetAmount();
+                mage.CastSpell(&target, SPELL_MAGE_ICICILE_VISUAL, true);
+                mage.CastCustomSpell(SPELL_MAGE_ICICLE_DAMAGE, SPELLVALUE_BASE_POINT0, amount, &target, true);
+                mage.RemoveAurasDueToSpell(SPELL_MAGE_ICICLE_STORE);
+                mage.CastCustomSpell(SPELL_MAGE_ICICLE_STORE, SPELLVALUE_BASE_POINT0, damage, &mage, true);
+                break;
+            }
+        }
+        else
+        {
+            mage.CastCustomSpell(SPELL_MAGE_ICICLE_STORE + i, SPELLVALUE_BASE_POINT0, damage, &mage, true);
+            break;
+        }
+    }
+}
+
+namespace
+{
+    bool CanUseBattlemage(Player const& mage)
+    {
+        return mage.GetClass() == CLASS_MAGE && mage.GetTalentSpecialization() == SPEC_MAGE_FROST &&
+            mage.HasSpell(SPELL_MAGE_BATTLEMAGE);
+    }
+
+    bool HasBattlemageBlade(Player const& mage, WeaponAttackType hand)
+    {
+        Item const* item = mage.GetWeaponForAttack(hand, true);
+        if (!item)
+            return false;
+
+        ItemTemplate const* weapon = item->GetTemplate();
+        return weapon->Class == ITEM_CLASS_WEAPON &&
+            (weapon->SubClass == ITEM_SUBCLASS_WEAPON_SWORD || weapon->SubClass == ITEM_SUBCLASS_WEAPON_DAGGER);
+    }
+
+    bool IsBattlemageActive(Unit& caster)
+    {
+        Player const* mage = caster.ToPlayer();
+        return mage && caster.HasAura(SPELL_MAGE_BATTLEMAGE_STANCE) && CanUseBattlemage(*mage);
+    }
+
+    bool HasIcyVeins(Unit const& caster)
+    {
+        return caster.HasAura(SPELL_MAGE_ICY_VEINS) || caster.HasAura(SPELL_MAGE_ICY_VEINS_GLYPHED);
+    }
+
+    SpellCastResult CheckBattlemageMeleeCast(Unit& caster, Unit* target)
+    {
+        if (!IsBattlemageActive(caster))
+            return SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW;
+        if (!HasBattlemageBlade(*caster.ToPlayer(), BASE_ATTACK))
+            return SPELL_FAILED_EQUIPPED_ITEM_CLASS_MAINHAND;
+        if (!target || !caster.IsValidAttackTarget(target))
+            return SPELL_FAILED_BAD_TARGETS;
+        if (!caster.IsWithinMeleeRange(target))
+            return SPELL_FAILED_OUT_OF_RANGE;
+        if (!caster.HasInArc(float(M_PI), target))
+            return SPELL_FAILED_UNIT_NOT_INFRONT;
+        return SPELL_CAST_OK;
+    }
+
+    void ClearBattlemageCharges(Unit& caster)
+    {
+        caster.RemoveAurasDueToSpell(SPELL_MAGE_BATTLEMAGE_PENDING);
+        caster.RemoveAurasDueToSpell(SPELL_MAGE_BATTLEMAGE_CHARGES);
+    }
+
+    void AddBattlemageStack(Unit& caster, uint32 spell)
+    {
+        if (Aura* aura = caster.GetAura(spell))
+        {
+            uint8 const maximum = uint8(aura->GetSpellInfo()->Effects[EFFECT_0].BasePoints);
+            aura->SetStackAmount(std::min<uint8>(aura->GetStackAmount() + 1, maximum));
+        }
+        else
+            caster.CastSpell(&caster, spell, true);
+    }
+
+    void EmpowerBattlemageOffhand(Unit& caster)
+    {
+        if (IsBattlemageActive(caster) && HasBattlemageBlade(*caster.ToPlayer(), OFF_ATTACK))
+            AddBattlemageStack(caster, SPELL_MAGE_BATTLEMAGE_PENDING);
+    }
+
+    void FilterBattlemageCleave(std::list<WorldObject*>& targets, Unit const* primary, uint32 limit)
+    {
+        targets.remove_if([primary](WorldObject const* target) { return !target || target == primary; });
+        if (primary && targets.size() > limit)
+            targets.sort([primary](WorldObject const* a, WorldObject const* b)
+            {
+                return a->GetExactDist2dSq(primary) < b->GetExactDist2dSq(primary);
+            });
+        if (targets.size() > limit)
+            targets.resize(limit);
+    }
+}
+
+class player_mage_battlemage : public PlayerScript
+{
+public:
+    player_mage_battlemage() : PlayerScript("player_mage_battlemage") { }
+
+    void OnLogin(Player* mage) override { UpdateKit(mage); }
+    void OnAfterUpdate(Player* mage, uint32 /*diff*/) override { UpdateKit(mage); }
+
+private:
+    static void UpdateKit(Player* mage)
+    {
+        if (mage->GetClass() != CLASS_MAGE)
+            return;
+
+        bool const eligible = CanUseBattlemage(*mage);
+        if (!eligible && mage->HasAura(SPELL_MAGE_BATTLEMAGE_STANCE))
+            mage->RemoveAurasDueToSpell(SPELL_MAGE_BATTLEMAGE_STANCE);
+
+        bool const active = eligible && mage->HasAura(SPELL_MAGE_BATTLEMAGE_STANCE);
+        UpdateAbility(*mage, SPELL_MAGE_BATTLEMAGE_STRIKE, active);
+        UpdateAbility(*mage, SPELL_MAGE_GLACIAL_BLIZZARD, active && mage->HasSpell(SPELL_MAGE_BLIZZARD));
+        UpdateAbility(*mage, SPELL_MAGE_RETIRED_GLACIAL_RUPTURE, false);
+
+        uint32 const hasteAura = SPELL_MAGE_GLACIAL_ICY_VEINS_HASTE;
+        if (active && mage->IsAlive() && HasIcyVeins(*mage))
+        {
+            if (!mage->HasAura(hasteAura) && sSpellMgr->GetSpellInfo(hasteAura))
+                mage->CastSpell(mage, hasteAura, true);
+        }
+        else if (mage->HasAura(hasteAura))
+            mage->RemoveAurasDueToSpell(hasteAura);
+
+        if (!active)
+            return;
+
+        if (AuraEffect* attackPower = mage->GetAuraEffect(SPELL_MAGE_BATTLEMAGE_STANCE, EFFECT_0))
+        {
+            float const amount = CalculatePct(mage->GetStat(STAT_INTELLECT), attackPower->GetSpellInfo()->Effects[EFFECT_0].BasePoints);
+            if (attackPower->GetFloatAmount() != amount)
+                attackPower->ChangeAmount(amount);
+        }
+
+        if (!mage->IsAlive() || !mage->IsInCombat() || !HasBattlemageBlade(*mage, OFF_ATTACK))
+            ClearBattlemageCharges(*mage);
+    }
+
+    static void UpdateAbility(Player& mage, uint32 id, bool enabled)
+    {
+        if (enabled && !mage.HasSpell(id) && sSpellMgr->GetSpellInfo(id))
+            mage.LearnSpell(id, false);
+        else if (!enabled && mage.HasSpell(id))
+            mage.RemoveSpell(id, false, false);
+    }
+};
+
+class spell_mage_battlemage : public SpellScript
+{
+    PrepareSpellScript(spell_mage_battlemage);
+
+    SpellCastResult CheckStance()
+    {
+        Player const* mage = GetCaster()->ToPlayer();
+        if (!mage || !CanUseBattlemage(*mage))
+            return SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW;
+        return mage->IsInCombat() ? SPELL_FAILED_AFFECTING_COMBAT : SPELL_CAST_OK;
+    }
+
+    void Toggle()
+    {
+        Unit* caster = GetCaster();
+        if (caster->HasAura(SPELL_MAGE_BATTLEMAGE_STANCE))
+            caster->RemoveAurasDueToSpell(SPELL_MAGE_BATTLEMAGE_STANCE);
+        else
+            caster->CastSpell(caster, SPELL_MAGE_BATTLEMAGE_STANCE, true);
+    }
+
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(spell_mage_battlemage::CheckStance);
+        AfterCast += SpellCastFn(spell_mage_battlemage::Toggle);
+    }
+};
+
+class spell_mage_battlemage_stance : public AuraScript
+{
+    PrepareAuraScript(spell_mage_battlemage_stance);
+
+    void Enable(AuraEffect const*, AuraEffectHandleModes)
+    {
+        if (Player* mage = GetUnitOwner()->ToPlayer(); mage && mage->GetClass() == CLASS_MAGE)
+            mage->SetCanDualWield(true);
+    }
+
+    void Disable(AuraEffect const*, AuraEffectHandleModes)
+    {
+        if (Player* mage = GetUnitOwner()->ToPlayer(); mage && mage->GetClass() == CLASS_MAGE)
+        {
+            ClearBattlemageCharges(*mage);
+            mage->RemoveAurasDueToSpell(SPELL_MAGE_GLACIAL_ICY_VEINS_HASTE);
+            mage->RemoveDynObject(SPELL_MAGE_GLACIAL_BLIZZARD);
+            mage->RemoveAurasDueToSpell(SPELL_MAGE_GLACIAL_BLIZZARD);
+            if (!mage->HasSpell(674)) // Keep an independently learned Dual Wield proficiency.
+            {
+                mage->SetCanDualWield(false);
+                if (mage->IsInWorld())
+                    mage->AutoUnequipOffhandIfNeed();
+            }
+        }
+    }
+
+    bool CheckOffhand(ProcEventInfo& eventInfo)
+    {
+        constexpr uint32 offhandAuto = PROC_FLAG_DONE_MELEE_AUTO_ATTACK | PROC_FLAG_DONE_OFFHAND_ATTACK;
+        Unit* mage = GetUnitOwner();
+        return (eventInfo.GetTypeMask() & offhandAuto) == offhandAuto &&
+            eventInfo.GetDamageInfo() && eventInfo.GetDamageInfo()->GetDamage() > 0 &&
+            mage->HasAura(SPELL_MAGE_BATTLEMAGE_PENDING) && IsBattlemageActive(*mage);
+    }
+
+    void HandleOffhand(AuraEffect const*, ProcEventInfo& eventInfo)
+    {
+        PreventDefaultAction();
+        Unit* mage = GetUnitOwner();
+        Aura* pending = mage->GetAura(SPELL_MAGE_BATTLEMAGE_PENDING);
+        if (!pending)
+            return;
+
+        uint8 const stacks = pending->GetStackAmount();
+        if (stacks > 1)
+            pending->SetStackAmount(stacks - 1);
+        else
+            mage->RemoveAurasDueToSpell(SPELL_MAGE_BATTLEMAGE_PENDING);
+
+        AddBattlemageStack(*mage, SPELL_MAGE_BATTLEMAGE_CHARGES);
+        if (Unit* target = eventInfo.GetActionTarget(); target && target->IsAlive())
+            mage->CastSpell(target, SPELL_MAGE_BATTLEMAGE_OFFHAND, true);
+    }
+
+    void Register() override
+    {
+        OnEffectApply += AuraEffectApplyFn(spell_mage_battlemage_stance::Enable, EFFECT_0, SPELL_AURA_MOD_ATTACK_POWER, AURA_EFFECT_HANDLE_REAL);
+        OnEffectRemove += AuraEffectRemoveFn(spell_mage_battlemage_stance::Disable, EFFECT_0, SPELL_AURA_MOD_ATTACK_POWER, AURA_EFFECT_HANDLE_REAL);
+        DoCheckProc += AuraCheckProcFn(spell_mage_battlemage_stance::CheckOffhand);
+        OnEffectProc += AuraEffectProcFn(spell_mage_battlemage_stance::HandleOffhand, EFFECT_1, SPELL_AURA_DUMMY);
+    }
+};
+
+class spell_mage_battlemage_frostbolt : public SpellScript
+{
+    PrepareSpellScript(spell_mage_battlemage_frostbolt);
+
+    SpellCastResult CheckCast()
+    {
+        return IsBattlemageActive(*GetCaster()) ? SPELL_FAILED_SPELL_UNAVAILABLE : SPELL_CAST_OK;
+    }
+
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(spell_mage_battlemage_frostbolt::CheckCast);
+    }
+};
+
+class spell_mage_battlemage_strike : public SpellScript
+{
+    PrepareSpellScript(spell_mage_battlemage_strike);
+
+    SpellCastResult CheckStrike()
+    {
+        return CheckBattlemageMeleeCast(*GetCaster(), GetExplTargetUnit());
+    }
+
+    void StartSwing()
+    {
+        if (Unit* target = GetExplTargetUnit())
+            GetCaster()->Attack(target, true);
+    }
+
+    void StoreStrikeIcicle()
+    {
+        if (int32 const damage = GetHitDamage(); damage > 0)
+            if (AuraEffect const* mastery = GetCaster()->GetAuraEffect(SPELL_MAGE_MASTERY_ICICLES, EFFECT_0))
+                StoreMageIcicle(*GetCaster(), *GetHitUnit(), CalculatePct(damage, mastery->GetFloatAmount()));
+    }
+
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(spell_mage_battlemage_strike::CheckStrike);
+        OnCast += SpellCastFn(spell_mage_battlemage_strike::StartSwing);
+        AfterHit += SpellHitFn(spell_mage_battlemage_strike::StoreStrikeIcicle);
+    }
+};
+
+class spell_mage_battlemage_offhand : public SpellScript
+{
+    PrepareSpellScript(spell_mage_battlemage_offhand);
+
+    void SelectCleave(std::list<WorldObject*>& targets)
+    {
+        if (!HasIcyVeins(*GetCaster()))
+        {
+            targets.clear();
+            return;
+        }
+
+        FilterBattlemageCleave(targets, GetExplTargetUnit(), GetSpellInfo()->Effects[EFFECT_2].BasePoints);
+    }
+
+    void Register() override
+    {
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_mage_battlemage_offhand::SelectCleave, EFFECT_1, TARGET_UNIT_CONE_ENEMY_104);
+    }
+};
+
+class spell_mage_glacial_cone_of_cold : public SpellScript
+{
+    PrepareSpellScript(spell_mage_glacial_cone_of_cold);
+
+    int32 damageBonusPct = 0;
+
+    bool Load() override
+    {
+        return IsBattlemageActive(*GetCaster());
+    }
+
+    void EmpowerCone()
+    {
+        if (GetHitResult() != SPELL_MISS_NONE || GetHitDamage() <= 0)
+            return;
+
+        if (!damageBonusPct)
+        {
+            Aura const* chargeAura = GetCaster()->GetAura(SPELL_MAGE_BATTLEMAGE_CHARGES);
+            if (!chargeAura)
+                return;
+
+            SpellEffectInfo const& settings = chargeAura->GetSpellInfo()->Effects[EFFECT_1];
+            uint8 const stacks = chargeAura->GetStackAmount();
+            if (stacks < settings.BasePoints)
+                return;
+
+            damageBonusPct = stacks * settings.MiscValue;
+            if (stacks == chargeAura->GetSpellInfo()->Effects[EFFECT_0].BasePoints)
+                damageBonusPct += settings.MiscValueB;
+            GetCaster()->RemoveAurasDueToSpell(SPELL_MAGE_BATTLEMAGE_CHARGES);
+        }
+
+        SetHitDamage(GetHitDamage() + CalculatePct(GetHitDamage(), damageBonusPct));
+    }
+
+    void Register() override
+    {
+        OnHit += SpellHitFn(spell_mage_glacial_cone_of_cold::EmpowerCone);
+    }
+};
+
+class spell_mage_glacial_blizzard : public SpellScript
+{
+    PrepareSpellScript(spell_mage_glacial_blizzard);
+
+    bool Validate(SpellInfo const*) override
+    {
+        return sSpellMgr->GetSpellInfo(SPELL_MAGE_BLIZZARD) != nullptr;
+    }
+
+    int32 GetManaCost()
+    {
+        // A SpellPower row for this variant lets the core handle the cost normally.
+        if (GetSpellInfo()->GetSpellPowerEntry(GetCaster()))
+            return GetSpell()->GetPowerCost();
+
+        SpellInfo const* blizzard = sSpellMgr->GetSpellInfo(SPELL_MAGE_BLIZZARD);
+        return blizzard->CalcPowerCost(GetCaster(), blizzard->GetSchoolMask());
+    }
+
+    SpellCastResult CheckBlizzard()
+    {
+        Unit* caster = GetCaster();
+        if (!IsBattlemageActive(*caster) || !caster->ToPlayer()->HasSpell(SPELL_MAGE_BLIZZARD))
+            return SPELL_FAILED_SPELL_UNAVAILABLE;
+
+        return !caster->ToPlayer()->GetCommandStatus(CHEAT_POWER) && GetManaCost() >
+            caster->GetPower(POWER_MANA) ? SPELL_FAILED_NO_POWER : SPELL_CAST_OK;
+    }
+
+    void ReplaceStorm()
+    {
+        Unit* caster = GetCaster();
+        if (!caster->ToPlayer()->GetCommandStatus(CHEAT_POWER) && !GetSpell()->IsTriggered())
+            caster->ModifyPower(POWER_MANA, GetSpell()->GetPowerCost() - GetManaCost());
+        caster->RemoveDynObject(SPELL_MAGE_GLACIAL_BLIZZARD);
+    }
+
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(spell_mage_glacial_blizzard::CheckBlizzard);
+        OnCast += SpellCastFn(spell_mage_glacial_blizzard::ReplaceStorm);
+    }
+};
+
+class spell_mage_glacial_blizzard_periodic : public AuraScript
+{
+    PrepareAuraScript(spell_mage_glacial_blizzard_periodic);
+
+    bool Validate(SpellInfo const*) override
+    {
+        return sSpellMgr->GetSpellInfo(SPELL_MAGE_BLIZZARD_DAMAGE) &&
+            sSpellMgr->GetSpellInfo(SPELL_MAGE_GLACIAL_BLIZZARD_DAMAGE);
+    }
+
+    void Tick(AuraEffect const* effect)
+    {
+        Unit* mage = GetUnitOwner();
+        if (!IsBattlemageActive(*mage) || !mage->IsAlive())
+            return;
+
+        if (DynamicObject const* storm = mage->GetDynObject(GetId()))
+        {
+            SpellInfo const* blizzard = sSpellMgr->GetSpellInfo(SPELL_MAGE_BLIZZARD_DAMAGE);
+            int32 const baseDamage = blizzard->Effects[EFFECT_0].CalcValue(mage);
+            mage->CastCustomSpell(storm->GetPositionX(), storm->GetPositionY(), storm->GetPositionZ(),
+                effect->GetSpellEffectInfo().TriggerSpell, &baseDamage, nullptr, nullptr, true, nullptr, effect);
+        }
+    }
+
+    void Register() override
+    {
+        OnEffectPeriodic += AuraEffectPeriodicFn(spell_mage_glacial_blizzard_periodic::Tick, EFFECT_1, SPELL_AURA_PERIODIC_DUMMY);
+    }
+};
+
 // 76613 - Mastery: Icicles
 class spell_mage_mastery_icicles : public AuraScript
 {
@@ -1114,30 +1569,7 @@ class spell_mage_mastery_icicles : public AuraScript
         }
         
         damage = CalculatePct(damage, mastery->GetFloatAmount());
-        for (int32 i = 0; i < 5; ++i)
-        {
-            if (mage->HasAura(SPELL_MAGE_ICICLE_STORE + i))
-            {
-                // If all icicles are stored, fire last and replace it with new
-                if (i != 4)
-                    continue;
-
-                if (AuraEffect const* icicle = mage->GetAuraEffect(SPELL_MAGE_ICICLE_STORE, EFFECT_0))
-                {
-                    int32 amount = icicle->GetAmount();
-                    mage->CastSpell(eventInfo.GetActionTarget(), SPELL_MAGE_ICICILE_VISUAL, true);
-                    mage->CastCustomSpell(SPELL_MAGE_ICICLE_DAMAGE, SPELLVALUE_BASE_POINT0, amount, eventInfo.GetActionTarget(), true);
-                    mage->RemoveAurasDueToSpell(SPELL_MAGE_ICICLE_STORE);
-                    mage->CastCustomSpell(SPELL_MAGE_ICICLE_STORE, SPELLVALUE_BASE_POINT0, damage, mage, true);
-                    break;
-                }
-            }
-            else
-            {
-                mage->CastCustomSpell(SPELL_MAGE_ICICLE_STORE + i, SPELLVALUE_BASE_POINT0, damage, mage, true);
-                break;
-            }
-        }
+        StoreMageIcicle(*mage, *eventInfo.GetActionTarget(), int32(damage));
     }
 
     void Register() override
@@ -1160,6 +1592,7 @@ class spell_mage_ice_lance : public SpellScript
         {
             m_fingersOfFrost = true;
             fingers->ModStackAmount(-1);
+            EmpowerBattlemageOffhand(*GetCaster());
         }
 
         if (GetCaster()->HasAura(SPELL_MAGE_MASTERY_ICICLES))
@@ -1225,6 +1658,7 @@ class spell_mage_fingers_of_frost_proc : public SpellScript
             SpellInfo const* info = sSpellMgr->GetSpellInfo(SPELL_MAGE_FINGERS_OF_FROST);
             switch (GetSpellInfo()->Id)
             {
+                case SPELL_MAGE_BATTLEMAGE_STRIKE:
                 case 116:
                     chance = info->Effects[0].BasePoints;
                     if (AuraEffect const* mod = caster->GetAuraEffect(SPELL_MAGE_T15_4P_BONUS, EFFECT_2))
@@ -1234,6 +1668,7 @@ class spell_mage_fingers_of_frost_proc : public SpellScript
                     chance = info->Effects[0].BasePoints;
                     break;
                 case 42208:
+                case SPELL_MAGE_GLACIAL_BLIZZARD_DAMAGE:
                     chance = info->Effects[1].BasePoints;
                     break;
                 default:
@@ -2067,6 +2502,9 @@ struct npc_mage_frozen_orb : public SpellDummyAI
     npc_mage_frozen_orb(Creature* creature)
         : SpellDummyAI(creature, true)
     {
+        // Keep Reset's forward movement when generic summon AI handles JustAppeared.
+        if (TempSummon* orb = creature->ToTempSummon())
+            orb->SetCanFollowOwner(false);
     }
 
     void Reset() override
@@ -2672,6 +3110,7 @@ class spell_frostfire_bolt : public SpellScript
             }
 
             GetCaster()->RemoveAura(brainFreez);
+            EmpowerBattlemageOffhand(*GetCaster());
 
             if (Aura const* bonus = GetCaster()->GetAura(SPELL_MAGE_T16_4P_BONUS))
                 if (roll_chance_i(bonus->GetSpellInfo()->Effects[EFFECT_1].CalcValue(GetCaster())))
@@ -3151,6 +3590,15 @@ void AddSC_mage_spell_scripts()
     new aura_script<spell_mage_2p_pvp>("spell_mage_2p_pvp");
     new aura_script<spell_mage_arcane_missiles_proc>("spell_mage_arcane_missiles_proc");
     new aura_script<spell_mage_arcane_missiles_proc_visual>("spell_mage_arcane_missiles_proc_visual");
+    new player_mage_battlemage();
+    new spell_script<spell_mage_battlemage>("spell_mage_battlemage");
+    new aura_script<spell_mage_battlemage_stance>("spell_mage_battlemage_stance");
+    new spell_script<spell_mage_battlemage_frostbolt>("spell_mage_battlemage_frostbolt");
+    new spell_script<spell_mage_battlemage_strike>("spell_mage_battlemage_strike");
+    new spell_script<spell_mage_battlemage_offhand>("spell_mage_battlemage_offhand");
+    new spell_script<spell_mage_glacial_cone_of_cold>("spell_mage_glacial_cone_of_cold");
+    new spell_script<spell_mage_glacial_blizzard>("spell_mage_glacial_blizzard");
+    new aura_script<spell_mage_glacial_blizzard_periodic>("spell_mage_glacial_blizzard_periodic");
     new aura_script<spell_mage_fingers_of_frost>("spell_mage_fingers_of_frost");
     new aura_script<spell_mastery_icicles_periodic>("spell_mastery_icicles_periodic");
     new aura_script<spell_mage_mastery_icicles>("spell_mage_mastery_icicles");
