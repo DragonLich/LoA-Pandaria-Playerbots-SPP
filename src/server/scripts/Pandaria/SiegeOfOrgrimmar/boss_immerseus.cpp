@@ -37,7 +37,12 @@
 #include "Map.h"
 #include "VehicleDefines.h"
 #include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "siege_of_orgrimmar.h"
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
 
 enum Yells
 {
@@ -57,14 +62,11 @@ enum Spells
     SPELL_SHA_BOLT_DUMMY        = 143290, // Dummy for SPELL_SHA_BOLT on eff 0 to cast it on all players in 500 yd.
     SPELL_SHA_BOLT              = 143293, // Triggers missile 143295 (summons NPC_SHA_BOLT).
     SPELL_SWIRL                 = 143309, // Applies Areatrigger 1018 (eff 1) on summoned NPC_SWIRL_TARGET - seems visual for water burst on boss. Eff 0 dummy aura.
-    SPELL_SWIRL_EFF             = 143412, // On players coming into contact with waters near Immerseus. Periodic damage aura every 0.25 seconds.
+    SPELL_SWIRL_EFF             = 143412, // Damage on contact with Immerseus's rotating jet.
     SPELL_SWIRL_SPRAY           = 143415, // Script effect (eff 0) for casting SPELL_SWIRL_ROOM on all triggers in room (NPC_SWIRL - "cracks in the ground").
     SPELL_SWIRL_SPRAY_AT        = 143410, // Applies Areatrigger 1024 on all NPC_SWIRL ground crack trigger mobs (visual).
-    SPELL_SWIRL_SPRAY_EFF       = 143413, // On players coming into contact with waters on NPC_SWIRL "ground crack" trigger mobs. Periodic damage aura every 0.25 seconds.
-    SPELL_CORROSIVE_BLAST       = 143436, // Damage + Shadow damage taken increase 45 sec.
-
-    // Out of melee range version.
-    SPELL_CORROSIVE_BLAST_OUM   = 143437, // Each sec.
+    SPELL_SWIRL_SPRAY_EFF       = 143413, // Periodic damage from moving ground waves.
+    SPELL_CORROSIVE_BLAST       = 143436, // Frontal damage and increased Shadow damage taken.
 
     // Swelling Corruption - Heroic only!
     // Handled directly in the script, left here as reminder of spells connections.
@@ -124,15 +126,15 @@ enum Events
     EVENT_SHA_BOLT              = 1,
     EVENT_SWIRL,
     EVENT_CORROSIVE_BLAST,
-    EVENT_CORROSIVE_BLAST_OUM, // Melee check.
     EVENT_SWELLING_CORRUPTION,
 
     // Second phase (Split).
     EVENT_SPLIT,
-    EVENT_PUDDLES_MOVE_CENTER,
+    EVENT_SUMMON_PUDDLES,
+    EVENT_SPLIT_WAVE,
+    EVENT_REFORM,
 
     // Both phases.
-    EVENT_SEEPING_SHA,
     EVENT_BERSERK,
 
     EVENT_SHA_BOLT_ROOM_CHECK,
@@ -156,10 +158,31 @@ enum Actions
 enum Phases
 {
     PHASE_IMMERSEUS_NORMAL       = 1,
-    PHASE_IMMERSEUS_SPLIT        = 2
+    PHASE_IMMERSEUS_SPLIT        = 2,
+    PHASE_IMMERSEUS_COMPLETE     = 3
 };
 
-#define MAX_SPLIT_PUDDLES        25       // Maximum number of puddles summoned each Split phase.
+namespace
+{
+    constexpr uint8 ImmerseusHealthByRound[] = { 100, 70, 40 };
+    constexpr uint8 ImmerseusSplitCount = sizeof(ImmerseusHealthByRound) / sizeof(ImmerseusHealthByRound[0]) - 1;
+    constexpr uint8 ImmerseusPuddlesPerSplit = 8;
+    constexpr uint32 ImmerseusCongealedSha = 71642;
+    constexpr float ImmerseusPuddleSpawnRadius = 6.0f;
+    constexpr int32 ImmerseusCorrosiveBlastDebuffMs = 12 * IN_MILLISECONDS;
+    constexpr uint8 ShaCorruptionDamageStackCap = 5;
+    constexpr uint8 ShaSplashPoolsPerWave = 24;
+    constexpr float ShaSplashInnerRadius = 22.0f;
+    constexpr float ShaSplashMiddleRadius = 36.0f;
+    constexpr float ShaSplashOuterRadius = 58.0f;
+    constexpr float ShaSplashMinimumSpacing = 9.0f;
+    constexpr float ShaSplashFloorTolerance = 4.0f;
+    constexpr Milliseconds ShaSplashPoolDuration = Seconds(16);
+    constexpr int32 SwirlWaveDurationMs = 6 * IN_MILLISECONDS;
+    constexpr Milliseconds SwirlRotationDelay = Milliseconds(500);
+    constexpr float SwirlJetHalfAngle = float(M_PI / 12.0);
+    constexpr float SwirlJetFloorTolerance = 4.0f;
+}
 
 class boss_immerseus : public CreatureScript
 {
@@ -178,14 +201,12 @@ class boss_immerseus : public CreatureScript
 
             Vehicle* vehicle;
             EventMap berserkerEvents;
-            uint8 phase;
-            uint8 corruptionToRemove;           // Sha Puddles killed / Contaminated Puddles healed in Split phase each increase it by 1. Used to set boss Corruption @ Phase 1 RR.
-            int8 shaPuddlesToSummon;           // For Split phase. 1 / each 4 Corruption points boss has.
-            int8 contaminatedPuddlesToSummon;  // For Split phase. 1 / each 4 Corruption points boss lacks.
-            uint8 puddleDoneCount;
-            uint32 tearsSlainCount;
+            uint8 phase = PHASE_IMMERSEUS_NORMAL;
+            uint8 round = 0;
+            uint8 puddlesRemaining = 0;
+            uint32 tearsSlainCount = 0;
             ObjectGuid targetGUID;
-            bool secondPhaseInProgress;         // Used as an UpdateAI diff check.
+            ObjectGuid swirlTargetGUID;
             bool hasDefendersFallen;
 
             void Reset() override
@@ -200,8 +221,13 @@ class boss_immerseus : public CreatureScript
                 events.Reset();
                 berserkerEvents.Reset();
                 scheduler.CancelAll();
+                phase = PHASE_IMMERSEUS_NORMAL;
+                round = 0;
+                puddlesRemaining = 0;
+                swirlTargetGUID = ObjectGuid::Empty;
                 summons.DespawnAll();
 
+                me->SetFullHealth();
                 me->SetPowerType(POWER_ENERGY);
                 me->SetMaxPower(POWER_ENERGY, 100);
                 me->SetPower(POWER_ENERGY, 100);
@@ -217,15 +243,7 @@ class boss_immerseus : public CreatureScript
                 me->UpdateMovementFlags();
                 me->NearTeleportTo(me->GetHomePosition().GetPositionX(), me->GetHomePosition().GetPositionY(), me->GetHomePosition().GetPositionZ(), me->GetHomePosition().GetOrientation());
 
-                phase = PHASE_IMMERSEUS_NORMAL;
-
-                corruptionToRemove = 0;
-                secondPhaseInProgress = false;
-
-                shaPuddlesToSummon = 0;
-                contaminatedPuddlesToSummon = 0;
                 targetGUID = ObjectGuid::Empty;
-                puddleDoneCount = 0;
                 tearsSlainCount = 0;
 
                 me->GetMap()->SetWorldState(WORLDSTATE_NO_MORE_TEARS, 0);
@@ -246,15 +264,7 @@ class boss_immerseus : public CreatureScript
             void JustEngagedWith(Unit* /*who*/) override
             {
                 DoCast(me, SPELL_SEEPING_SHA, true);
-                events.ScheduleEvent(EVENT_SEEPING_SHA,       100);
-                events.ScheduleEvent(EVENT_SHA_BOLT,         5000);
-                events.ScheduleEvent(EVENT_CORROSIVE_BLAST, 10000);
-                events.ScheduleEvent(EVENT_SWIRL,           20000);
-
-                if (me->GetMap()->IsHeroic())
-                    events.ScheduleEvent(EVENT_SWELLING_CORRUPTION, 9900);
-
-                events.ScheduleEvent(EVENT_CORROSIVE_BLAST_OUM, 4000); // Melee check (tank).
+                ScheduleBossAbilities();
                 berserkerEvents.ScheduleEvent(EVENT_BERSERK, 605000); // 6 minutes, 5 seconds according to logs.
                 berserkerEvents.ScheduleEvent(EVENT_CHECK_WIPE, 1 * IN_MILLISECONDS);
 
@@ -274,30 +284,32 @@ class boss_immerseus : public CreatureScript
                     me->GetMap()->SetWorldState(WORLDSTATE_NO_MORE_TEARS, 1);
             }
 
-            void DamageTaken(Unit* attacker, uint32& damage) override
+            void DamageTaken(Unit* /*attacker*/, uint32& damage) override
             {
-                if (me->HasUnitState(UNIT_STATE_CASTING) && me->GetHealth() <= damage)
+                if (phase != PHASE_IMMERSEUS_NORMAL)
                 {
                     damage = 0;
                     return;
                 }
 
-                if (phase == PHASE_IMMERSEUS_SPLIT)
-                {
-                    damage = 0;
+                if (damage < me->GetHealth())
                     return;
-                }
 
-                // Handle Split phase entrance and event ending.
-                if (phase == PHASE_IMMERSEUS_NORMAL && damage >= me->GetHealth())
-                {
-                    damage = 0;
+                damage = 0;
+                if (round == ImmerseusSplitCount)
+                    HandleFinishEncounter();
+                else
+                    BeginSplit();
+            }
 
-                    if (me->GetPower(POWER_ENERGY) > 10) // Split phase.
-                        ChangePhase(PHASE_IMMERSEUS_SPLIT);
-                    else // Boss is done.
-                        HandleFinishEncounter();
-                }
+            void SpellHitTarget(Unit* target, SpellInfo const* spell) override
+            {
+                if (spell->Id == SPELL_CORROSIVE_BLAST)
+                    if (Aura* aura = target->GetAura(SPELL_CORROSIVE_BLAST, me->GetGUID()))
+                    {
+                        aura->SetMaxDuration(ImmerseusCorrosiveBlastDebuffMs);
+                        aura->SetDuration(ImmerseusCorrosiveBlastDebuffMs);
+                    }
             }
 
             void DoAction(int32 actionId) override
@@ -310,7 +322,7 @@ class boss_immerseus : public CreatureScript
                 }
             }
 
-            void SpellHit(Unit* caster, SpellInfo const* spell) override
+            void SpellHit(Unit* /*caster*/, SpellInfo const* spell) override
             {
                 if (!instance)
                     return;
@@ -331,24 +343,21 @@ class boss_immerseus : public CreatureScript
                 summons.Summon(summon);
                 summon->setActive(true);
 
-                if (me->IsInCombat())
+                if (summon->GetEntry() != NPC_SHA_BOLT && me->IsInCombat())
                     summon->SetInCombatWithZone();
             }
 
             void SummonedCreatureDespawn(Creature* summon) override
             {
                 summons.Despawn(summon);
+                if (summon->GetGUID() == swirlTargetGUID)
+                    swirlTargetGUID = ObjectGuid::Empty;
 
-                if (summon->GetEntry() != NPC_SHA_PUDDLE && summon->GetEntry() != NPC_CONTAMINATED_PUDDLE)
+                if (phase != PHASE_IMMERSEUS_SPLIT || summon->GetEntry() != NPC_SHA_PUDDLE || !puddlesRemaining)
                     return;
 
-                uint8 puddlesCount = Is25ManRaid() ? MAX_SPLIT_PUDDLES : MAX_SPLIT_PUDDLES - 5;
-                if (++puddleDoneCount >= puddlesCount && secondPhaseInProgress)
-                {
-                    secondPhaseInProgress = false;
-                    Talk(ANN_REFORM);
-                    DoCast(me, SPELL_REFORM);
-                }
+                if (--puddlesRemaining == 0)
+                    events.ScheduleEvent(EVENT_REFORM, 200);
             }
 
             // Used to despawn all summons having a specific entry.
@@ -361,133 +370,191 @@ class boss_immerseus : public CreatureScript
                     itr->DespawnOrUnsummon();
             }
 
-            // Used to move and despawn all Sha Bolt Puddles.
-            void MoveAndDespawnPuddles()
+            void ScheduleBossAbilities()
             {
-                std::list<Creature*> shaPuddlesList;
-                GetCreatureListWithEntryInGrid(shaPuddlesList, me, NPC_SHA_BOLT, 200.0f);
+                events.ScheduleEvent(EVENT_SHA_BOLT, 5000);
+                events.ScheduleEvent(EVENT_CORROSIVE_BLAST, 10000);
+                events.ScheduleEvent(EVENT_SWIRL, 20000);
 
-                for (auto&& itr : shaPuddlesList)
-                    itr->AI()->DoAction(ACTION_START_INTRO);
+                if (IsHeroic())
+                    events.ScheduleEvent(EVENT_SWELLING_CORRUPTION, 9900);
             }
 
-            // Used as an internal function for calling Boss Phase changes.
-            void ChangePhase(uint8 bossPhase)
+            void ScatterShaSplash()
             {
-                // Just preventing processing of any unwanted calls.
-                if (bossPhase > PHASE_IMMERSEUS_SPLIT)
+                std::list<Creature*> existingPools;
+                GetCreatureListWithEntryInGrid(existingPools, me, NPC_SHA_BOLT, ShaSplashOuterRadius * 2.0f);
+
+                std::vector<Position> occupied;
+                occupied.reserve(existingPools.size() + ShaSplashPoolsPerWave);
+                for (Creature* pool : existingPools)
+                    occupied.push_back(*pool);
+
+                float const sectorSize = float(2.0 * M_PI / ShaSplashPoolsPerWave);
+                float const rotation = frand(0.0f, sectorSize * ShaSplashPoolsPerWave);
+                float const centerZ = ImmerseusCenterPos.GetPositionZ();
+                for (uint8 sector = 0; sector < ShaSplashPoolsPerWave; ++sector)
+                {
+                    bool const inner = sector % 2 == 0;
+                    float const minRadius = inner ? ShaSplashInnerRadius : ShaSplashMiddleRadius;
+                    float const maxRadius = inner ? ShaSplashMiddleRadius : ShaSplashOuterRadius;
+                    for (uint8 attempt = 0; attempt < 24; ++attempt)
+                    {
+                        bool const useSector = attempt < 8;
+                        float const angle = useSector ? rotation + sectorSize * (sector + frand(0.0f, 1.0f))
+                                                      : frand(0.0f, sectorSize * ShaSplashPoolsPerWave);
+                        float const startRadius = useSector ? minRadius : ShaSplashInnerRadius;
+                        float const endRadius = useSector ? maxRadius : ShaSplashOuterRadius;
+                        float const radius = std::sqrt(frand(startRadius * startRadius, endRadius * endRadius));
+                        float const x = ImmerseusCenterPos.GetPositionX() + radius * std::cos(angle);
+                        float const y = ImmerseusCenterPos.GetPositionY() + radius * std::sin(angle);
+                        float const z = me->GetMap()->GetHeight(me->GetPhaseMask(), x, y, centerZ + ShaSplashFloorTolerance);
+                        if (!std::isfinite(z) || std::abs(z - centerZ) > ShaSplashFloorTolerance)
+                            continue;
+
+                        Position const position = { x, y, z, 0.0f };
+                        if (std::any_of(occupied.begin(), occupied.end(), [&position](Position const& other)
+                        {
+                            return position.GetExactDist2dSq(other) < ShaSplashMinimumSpacing * ShaSplashMinimumSpacing;
+                        }))
+                            continue;
+
+                        if (me->SummonCreature(NPC_SHA_BOLT, position, TEMPSUMMON_TIMED_DESPAWN, ShaSplashPoolDuration))
+                        {
+                            occupied.push_back(position);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            void BeginSplit()
+            {
+                phase = PHASE_IMMERSEUS_SPLIT;
+                puddlesRemaining = 0;
+                me->SetHealth(1);
+                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
+                events.Reset();
+                scheduler.CancelAll();
+
+                if (targetGUID)
+                    me->RemoveChanneledCast(targetGUID);
+                targetGUID = ObjectGuid::Empty;
+                me->InterruptNonMeleeSpells(false);
+                ClearBossPhaseEffects();
+
+                events.ScheduleEvent(EVENT_SPLIT, 200);
+            }
+
+            void ClearBossPhaseEffects()
+            {
+                swirlTargetGUID = ObjectGuid::Empty;
+                me->RemoveAurasDueToSpell(SPELL_SWIRL);
+                summons.DespawnEntry(NPC_SWIRL_TARGET);
+                DespawnSummon(NPC_SHA_BOLT);
+                DespawnSummon(ImmerseusCongealedSha);
+                me->RemoveAurasDueToSpell(SPELL_SWELLING_CORRUPTION);
+
+                StopGroundWaves();
+
+                if (instance)
+                {
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_CORROSIVE_BLAST);
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SEEPING_SHA_EFF);
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHA_SPLASH_EFF);
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHA_CORRUPTION_DMG);
+                }
+            }
+
+            void StopGroundWaves()
+            {
+                std::list<Creature*> swirls;
+                GetCreatureListWithEntryInGrid(swirls, me, NPC_SWIRL, 200.0f);
+                for (Creature* swirl : swirls)
+                    swirl->AI()->DoAction(ACTION_RESET_SWIRLS);
+
+                if (instance)
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SWIRL_SPRAY_EFF);
+            }
+
+            void SummonSplitPuddles()
+            {
+                Player* target = nullptr;
+                if (Unit* victim = me->GetVictim())
+                    target = victim->GetCharmerOrOwnerPlayerOrPlayerItself();
+
+                if (!target || !target->IsAlive())
+                {
+                    target = nullptr;
+                    for (auto const& reference : me->GetMap()->GetPlayers())
+                    {
+                        Player* player = reference.GetSource();
+                        if (player && player->IsAlive() && !player->IsGameMaster())
+                        {
+                            target = player;
+                            break;
+                        }
+                    }
+                }
+
+                if (!target)
+                {
+                    EnterEvadeMode();
+                    return;
+                }
+
+                for (uint8 i = 0; i < ImmerseusPuddlesPerSplit; ++i)
+                {
+                    float const angle = float(2.0 * M_PI * i / ImmerseusPuddlesPerSplit);
+                    Position const spawn = target->GetFirstCollisionPosition(ImmerseusPuddleSpawnRadius, angle);
+                    Creature* puddle = me->SummonCreature(NPC_SHA_PUDDLE, spawn, TEMPSUMMON_CORPSE_DESPAWN);
+                    if (!puddle)
+                        puddle = me->SummonCreature(NPC_SHA_PUDDLE, *target, TEMPSUMMON_CORPSE_DESPAWN);
+                    if (!puddle)
+                    {
+                        EnterEvadeMode();
+                        return;
+                    }
+
+                    ++puddlesRemaining;
+                    puddle->SetFullHealth();
+                    if (puddle->AI())
+                        puddle->AI()->AttackStart(target);
+                }
+            }
+
+            void Reform()
+            {
+                if (phase != PHASE_IMMERSEUS_SPLIT || puddlesRemaining || round >= ImmerseusSplitCount)
                     return;
 
-                switch (bossPhase)
-                {
-                    case PHASE_IMMERSEUS_NORMAL: // When all adds are killed / healed or reached boss.
-                    {
-                        phase = PHASE_IMMERSEUS_NORMAL;
-                        int32 powersRemaining = me->GetPower(POWER_ENERGY) - corruptionToRemove;
-                        
-                        if (IsHeroic())
-                            summons.DespawnEntry(NPC_SHA_POOL);
+                events.CancelEvent(EVENT_SPLIT_WAVE);
+                StopGroundWaves();
 
-                        // Finish Encounter
-                        if (powersRemaining < 10)
-                            HandleFinishEncounter();
-                        else
-                        {
-                            if (uint32 healthRemaining = me->GetMaxHealth() * (0.01 * powersRemaining))
-                                me->SetHealth(healthRemaining < 1 ? 1 : healthRemaining); // Works like percentage calculation (MaxHealth * (100% - (1% * KilledHealedAdds))).
+                ++round;
+                phase = PHASE_IMMERSEUS_NORMAL;
+                uint8 const healthPct = ImmerseusHealthByRound[round];
+                auto const health = me->CountPctFromMaxHealth(healthPct);
+                me->SetHealth(health ? health : 1);
+                me->SetPower(POWER_ENERGY, healthPct);
 
-                            me->SetPower(POWER_ENERGY, powersRemaining);
-
-                            events.ScheduleEvent(EVENT_SHA_BOLT, 5000);
-                            events.ScheduleEvent(EVENT_CORROSIVE_BLAST, 10000);
-                            events.ScheduleEvent(EVENT_SWIRL, 20000);
-                            events.ScheduleEvent(EVENT_CORROSIVE_BLAST_OUM, 4000);
-
-                            if (IsHeroic())
-                                events.ScheduleEvent(EVENT_SWELLING_CORRUPTION, 9900);
-
-                            if (instance)
-                                instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SEEPING_SHA_EFF);
-                        }
-
-                        me->RemoveAurasDueToSpell(SPELL_SPLIT);
-                        me->RemoveAurasDueToSpell(SPELL_EMERGE); // Emerge.
-                        me->RemoveAurasDueToSpell(SPELL_SHA_POOL_AURA);
-                        me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
-                        corruptionToRemove = 0;
-                        shaPuddlesToSummon = 0;
-                        contaminatedPuddlesToSummon = 0;
-                        break;
-                    }
-                    case PHASE_IMMERSEUS_SPLIT: // When boss "dies" (reaches < 1 health).
-                        phase = PHASE_IMMERSEUS_SPLIT;
-                        puddleDoneCount = 0;
-                        MoveAndDespawnPuddles();
-                        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
-                        events.CancelEvent(EVENT_SHA_BOLT);
-                        events.CancelEvent(EVENT_CORROSIVE_BLAST);
-                        events.CancelEvent(EVENT_SWIRL);
-                        events.CancelEvent(EVENT_CORROSIVE_BLAST_OUM);
-
-                        if (IsHeroic())
-                        {
-                            me->RemoveAurasDueToSpell(SPELL_SWELLING_CORRUPTION);
-                            events.CancelEvent(EVENT_SWELLING_CORRUPTION);
-
-                            // controller of pool
-                            if (Creature* shaPool = me->SummonCreature(NPC_SHA_POOL, me->GetPositionX(), me->GetPositionY(), 246.835f, me->GetOrientation(), TEMPSUMMON_MANUAL_DESPAWN))
-                            {
-                                shaPool->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
-                                shaPool->SetDisplayId(49056); // not sure, but his hitbox should`be same like an encounter
-                                shaPool->CastSpell(shaPool, SPELL_SPLIT, true);
-                                shaPool->CastSpell(shaPool, SPELL_SHA_POOL_AURA, true);
-                                shaPool->SetObjectScale(1.0f);
-                            }
-                        }
-
-                        if (instance)
-                            instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SEEPING_SHA_EFF);
-
-                        events.ScheduleEvent(EVENT_SPLIT, 200);
-                        break;
-
-                    default: break;
-                }
-            }
-
-            // Used as an Add counter function for SPELL_SPLIT calculations.
-            void CalculateShaContaminatedPuddles()
-            {
-                // Generate some local variables, calculate the correct boss ones and make any necessary extra checks.
-                uint8 myEnergy = me->GetPower(POWER_ENERGY);
-                uint8 myEnergyMissing = 100 - myEnergy;
-
-                shaPuddlesToSummon = myEnergy / 4; // Select the lowest number.
-
-                contaminatedPuddlesToSummon = myEnergyMissing > 20 ? myEnergyMissing / 4 : 5; // 5 by default, doesn`t matter losed state
-
-                uint8 totalAddsToSummon = shaPuddlesToSummon + contaminatedPuddlesToSummon;
-
-                uint8 maxSplitCount = Is25ManRaid() ? MAX_SPLIT_PUDDLES : MAX_SPLIT_PUDDLES - 5;
-                // Far fetched to believe we get here, but worth to check.
-                if (totalAddsToSummon > maxSplitCount)
-                {
-                    if (shaPuddlesToSummon > contaminatedPuddlesToSummon)
-                        shaPuddlesToSummon -= totalAddsToSummon - maxSplitCount;
-                    else
-                        contaminatedPuddlesToSummon -= totalAddsToSummon - maxSplitCount;
-                }
-                else if (totalAddsToSummon < maxSplitCount)
-                {
-                    if (shaPuddlesToSummon > contaminatedPuddlesToSummon)
-                        contaminatedPuddlesToSummon += maxSplitCount - totalAddsToSummon;
-                    else
-                        shaPuddlesToSummon += maxSplitCount - totalAddsToSummon;
-                }
+                me->RemoveAurasDueToSpell(SPELL_SPLIT);
+                me->RemoveAurasDueToSpell(SPELL_EMERGE);
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
+                ScheduleBossAbilities();
             }
 
             void HandleFinishEncounter()
             {
+                phase = PHASE_IMMERSEUS_COMPLETE;
+                events.Reset();
+                scheduler.CancelAll();
+                if (targetGUID)
+                    me->RemoveChanneledCast(targetGUID);
+                targetGUID = ObjectGuid::Empty;
+                me->InterruptNonMeleeSpells(false);
+                ClearBossPhaseEffects();
+
                 if (Player* player = me->GetMap()->GetFirstPlayerInInstance())
                 {
                     player->RewardPersonalLootAndCurrency(me);
@@ -506,6 +573,9 @@ class boss_immerseus : public CreatureScript
                 me->SetFullHealth();
                 me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
 
+                if (!instance)
+                    return;
+
                 instance->UpdateEncounterState(ENCOUNTER_CREDIT_CAST_SPELL, SPELL_IMMERSEUS_KILL_CREDIT, me);
                 instance->DoUpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_BE_SPELL_TARGET, SPELL_IMMERSEUS_KILL_CREDIT);
 
@@ -521,7 +591,7 @@ class boss_immerseus : public CreatureScript
 
             void EnterEvadeMode(EvadeReason why = EVADE_REASON_OTHER) override
             {
-                DespawnSummon(NPC_SHA_BOLT);
+                ClearBossPhaseEffects();
 
                 me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_DISABLE_MOVE);
                 me->AddUnitState(UNIT_STATE_EVADE);
@@ -546,7 +616,7 @@ class boss_immerseus : public CreatureScript
                     instance->DoRemoveBloodLustDebuffSpellOnPlayers();
                 }
 
-                _EnterEvadeMode();
+                _EnterEvadeMode(why);
 
                 me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_NON_ATTACKABLE);
                 _DespawnAtEvade();
@@ -586,11 +656,40 @@ class boss_immerseus : public CreatureScript
                 _JustDied();
             }
 
+            void CheckSwirlHits()
+            {
+                if (phase != PHASE_IMMERSEUS_NORMAL || !swirlTargetGUID || !me->HasAura(SPELL_SWIRL))
+                    return;
+
+                Creature const* swirlTarget = ObjectAccessor::GetCreature(*me, swirlTargetGUID);
+                if (!swirlTarget || !swirlTarget->IsAlive() || !swirlTarget->IsSplineEnabled())
+                    return;
+
+                float const jetAngle = me->GetAngle(swirlTarget);
+                float const jetLengthSquared = me->GetExactDist2dSq(swirlTarget);
+                SpellInfo const* hitSpell = sSpellMgr->GetSpellInfo(SPELL_SWIRL_EFF);
+                for (auto const& reference : me->GetMap()->GetPlayers())
+                {
+                    Player* player = reference.GetSource();
+                    if (!player || !player->IsAlive() || player->IsGameMaster())
+                        continue;
+
+                    if (std::abs(player->GetPositionZ() - ImmerseusCenterPos.GetPositionZ()) > SwirlJetFloorTolerance ||
+                        me->GetExactDist2dSq(player) > jetLengthSquared ||
+                        std::abs(std::remainder(me->GetAngle(player) - jetAngle, float(2.0 * M_PI))) > SwirlJetHalfAngle)
+                        continue;
+
+                    if (hitSpell)
+                        me->SendSpellNonMeleeDamageLog(player, hitSpell->Id, player->GetHealth(), hitSpell->GetSchoolMask(), 0, 0, false, 0);
+                    me->Kill(player, true, hitSpell);
+                }
+            }
+
             void UpdateAI(uint32 diff) override
             {
                 scheduler.Update(diff);
 
-                if (!UpdateVictim())
+                if (phase == PHASE_IMMERSEUS_COMPLETE || (phase == PHASE_IMMERSEUS_NORMAL && !me->IsInCombat()))
                     return;
 
                 berserkerEvents.Update(diff);
@@ -607,7 +706,7 @@ class boss_immerseus : public CreatureScript
                             if (instance && instance->IsWipe(100.0f, me))
                             {
                                 EnterEvadeMode();
-                                break;
+                                return;
                             }
 
                             berserkerEvents.ScheduleEvent(EVENT_CHECK_WIPE, 1 * IN_MILLISECONDS);
@@ -615,7 +714,9 @@ class boss_immerseus : public CreatureScript
                     }
                 }
 
-                if (me->HasUnitState(UNIT_STATE_CASTING))
+                CheckSwirlHits();
+
+                if ((phase == PHASE_IMMERSEUS_NORMAL && !UpdateVictim()) || me->HasUnitState(UNIT_STATE_CASTING))
                     return;
 
                 while (uint32 eventId = events.ExecuteEvent())
@@ -627,7 +728,7 @@ class boss_immerseus : public CreatureScript
                         case EVENT_SHA_BOLT:
                         {
                             if (phase == PHASE_IMMERSEUS_NORMAL)
-                                DoCast(me, SPELL_SHA_BOLT_DUMMY);
+                                ScatterShaSplash();
 
                             events.ScheduleEvent(EVENT_SHA_BOLT, urand(11000, 15000)); // 6 - 20 seconds in logs.
                             break;
@@ -653,17 +754,19 @@ class boss_immerseus : public CreatureScript
                                 float sOri = Position::NormalizeOrientation(frand(0.0f, 2 * M_PI));
                                 GetPositionWithDistInOrientation(me, 65.0f, sOri, x, y);
 
-                                if (Creature* swirlTarget = me->SummonCreature(NPC_SWIRL_TARGET, x, y, 246.83f, 0.0f, TEMPSUMMON_TIMED_DESPAWN, 13100ms))
+                                if (Creature* swirlTarget = me->SummonCreature(NPC_SWIRL_TARGET, x, y, 246.83f, 0.0f, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(13100)))
                                 {
+                                    swirlTargetGUID = swirlTarget->GetGUID();
                                     me->PrepareChanneledCast(sOri, SPELL_SWIRL);
-                                    me->SetGuidValue(UNIT_FIELD_CHANNEL_OBJECT, swirlTarget->GetGUID());
-                                    me->SetTarget(swirlTarget->GetGUID());
+                                    me->SetGuidValue(UNIT_FIELD_CHANNEL_OBJECT, swirlTargetGUID);
+                                    me->SetTarget(swirlTargetGUID);
                                 }
 
                                 scheduler
                                     .Schedule(Milliseconds(13500), [this](TaskContext context)
                                 {
                                     me->RemoveChanneledCast(targetGUID);
+                                    targetGUID = ObjectGuid::Empty;
                                 });
                             }
                             events.ScheduleEvent(EVENT_SWIRL, urand(46500, 50500)); // 48.5 seconds in logs.
@@ -692,18 +795,24 @@ class boss_immerseus : public CreatureScript
                         case EVENT_SPLIT:
                         {
                             Talk(ANN_SPLIT);
-                            CalculateShaContaminatedPuddles();
-                            DoCast(me, SPELL_SPLIT);
-                            secondPhaseInProgress = true;
+                            DoCast(me, SPELL_SPLIT, true);
+                            events.ScheduleEvent(EVENT_SUMMON_PUDDLES, 650);
+                            events.ScheduleEvent(EVENT_SPLIT_WAVE, 3000);
                             break;
                         }
-                        // Phase 1 + Phase 2 (General).
-                        case EVENT_CORROSIVE_BLAST_OUM:
-                            if (phase == PHASE_IMMERSEUS_NORMAL)
-                                if ((me->GetVictim() && me->GetVictim()->GetExactDist2d(me->GetHomePosition().GetPositionX(), me->GetHomePosition().GetPositionY()) > 50.0f))
-                                    DoCast(me->GetVictim(), SPELL_CORROSIVE_BLAST, true);
-
-                            events.ScheduleEvent(EVENT_CORROSIVE_BLAST_OUM, 2000);
+                        case EVENT_SUMMON_PUDDLES:
+                            SummonSplitPuddles();
+                            break;
+                        case EVENT_SPLIT_WAVE:
+                            if (phase == PHASE_IMMERSEUS_SPLIT)
+                            {
+                                DoCast(me, SPELL_SWIRL_SPRAY, true);
+                                events.ScheduleEvent(EVENT_SPLIT_WAVE, 8000);
+                            }
+                            break;
+                        case EVENT_REFORM:
+                            Talk(ANN_REFORM);
+                            DoCast(me, SPELL_REFORM, true);
                             break;
 
                         default: break;
@@ -769,7 +878,13 @@ struct npc_swirl_immerseus : public ScriptedAI
         switch (actionId)
         {
             case ACTION_START_INTRO:
-                DoCast(me, SPELL_SWIRL_SPRAY_AT);
+                scheduler.CancelAll();
+                DoCast(me, SPELL_SWIRL_SPRAY_AT, true);
+                if (Aura* wave = me->GetAura(SPELL_SWIRL_SPRAY_AT))
+                {
+                    wave->SetMaxDuration(SwirlWaveDurationMs);
+                    wave->SetDuration(SwirlWaveDurationMs);
+                }
             
                 scheduler
                     .Schedule(Milliseconds(100), [this](TaskContext context)
@@ -797,80 +912,41 @@ struct npc_swirl_target_immerseus : public ScriptedAI
 {
     npc_swirl_target_immerseus(Creature* creature) : ScriptedAI(creature) { }
 
-    float x, y, dist;
-    bool clockWise;
+    TaskScheduler scheduler;
 
     void Reset() override
     {
+        scheduler.CancelAll();
+        me->SetReactState(REACT_PASSIVE);
         me->SetSpeed(MOVE_RUN, 2.5f);
         me->SetSpeed(MOVE_WALK, 2.5f);
-        clockWise = IsHeroic() ? 1 : urand(0, 1);
+    }
 
-        dist = me->GetExactDist2d(&ImmerseusCenterPos);
-
-        if (Creature* immerseus = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(DATA_IMMERSEUS) : ObjectGuid::Empty))
+    void IsSummonedBy(Unit* summoner) override
+    {
+        ObjectGuid const summonerGuid = summoner->GetGUID();
+        scheduler.Schedule(SwirlRotationDelay, [this, summonerGuid](TaskContext)
         {
+            Unit const* immerseus = ObjectAccessor::GetUnit(*me, summonerGuid);
+            if (!immerseus || !immerseus->IsAlive())
+                return;
+
+            bool const clockwise = IsHeroic() || urand(0, 1);
+            float const radius = me->GetExactDist2d(&ImmerseusCenterPos);
+            float const initialAngle = immerseus->GetAngle(me);
+
             Movement::MoveSplineInit init(me);
             for (uint8 i = 1; i < 41; ++i)
             {
-                float step = clockWise ? - (i * M_PI / 20) : (i * M_PI / 20);
-                x = ImmerseusCenterPos.GetPositionX() + (dist * cos(Position::NormalizeOrientation(immerseus->GetAngle(me) + step)));
-                y = ImmerseusCenterPos.GetPositionY() + (dist * sin(Position::NormalizeOrientation(immerseus->GetAngle(me) + step)));
-
+                float const step = float(i * M_PI / 20.0);
+                float const angle = Position::NormalizeOrientation(initialAngle + (clockwise ? -step : step));
+                float const x = ImmerseusCenterPos.GetPositionX() + radius * std::cos(angle);
+                float const y = ImmerseusCenterPos.GetPositionY() + radius * std::sin(angle);
                 init.Path().push_back(G3D::Vector3(x, y, me->GetPositionZ()));
             }
 
             init.SetCyclic();
             init.Launch();
-        }
-    }
-};
-
-// Sha Puddle 71603
-struct npc_sha_puddle_immerseus : public ScriptedAI
-{
-    npc_sha_puddle_immerseus(Creature* creature) : ScriptedAI(creature) 
-    {
-        me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
-        me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_FEAR, true);
-        me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_FREEZE, true);
-        me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_POLYMORPH, true);
-        me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_HORROR, true);
-        me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_SAPPED, true);
-        me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_CHARM, true);
-        me->ApplySpellImmune(0, IMMUNITY_MECHANIC, MECHANIC_DISORIENTED, true);
-    }
-
-    TaskScheduler scheduler;
-    ObjectGuid summonerGUID;
-    bool reachedBoss;
-
-    void IsSummonedBy(Unit* summoner) override
-    {
-        reachedBoss = false;
-        me->SetInCombatWithZone();
-        me->SetReactState(REACT_PASSIVE);
-        DoCast(me, SPELL_SHA_SLIME, true);
-        summonerGUID = summoner->GetGUID();
-
-        scheduler
-            .Schedule(Seconds(2), [this](TaskContext context)
-        {
-            if (Creature* Immerseus = ObjectAccessor::GetCreature(*me, summonerGUID))
-            {
-                me->GetMotionMaster()->MoveFollow(Immerseus, 2.0f, me->GetAngle(Immerseus));
-
-                if (me->GetExactDist2d(Immerseus) <= 20.0f && !reachedBoss)
-                {
-                    reachedBoss = true;
-                    me->GetMotionMaster()->MovementExpired();
-                    me->DespawnOrUnsummon(200);
-                    Immerseus->CastSpell(Immerseus, SPELL_ERRUPTING_SHA, true);
-                    return;
-                }
-
-                context.Repeat(Seconds(1));
-            }
         });
     }
 
@@ -878,16 +954,35 @@ struct npc_sha_puddle_immerseus : public ScriptedAI
     {
         scheduler.Update(diff);
     }
+};
 
-    void JustDied(Unit* killer) override
+// Sha Puddle 71603
+struct npc_sha_puddle_immerseus : public ScriptedAI
+{
+    npc_sha_puddle_immerseus(Creature* creature) : ScriptedAI(creature) { }
+
+    void IsSummonedBy(Unit* /*summoner*/) override
     {
-        // Set boss corruption to remove to +1.
-        if (Creature* Immerseus = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(DATA_IMMERSEUS) : ObjectGuid::Empty))
-            CAST_AI(boss_immerseus::boss_immerseusAI, Immerseus->AI())->corruptionToRemove += 1;
+        me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_PACIFIED | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_DISABLE_MOVE);
+        me->SetReactState(REACT_AGGRESSIVE);
+        DoCast(me, SPELL_SHA_SLIME, true);
+        me->SetInCombatWithZone();
+    }
 
-        // Cast the buffs.
+    void UpdateAI(uint32 /*diff*/) override
+    {
+        if (UpdateVictim())
+            DoMeleeAttackIfReady();
+    }
+
+    void JustDied(Unit* /*killer*/) override
+    {
+        // Split puddles count towards the original add-kill achievement.
+        if (Creature* immerseus = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(DATA_IMMERSEUS) : ObjectGuid::Empty))
+            immerseus->AI()->SetData(TYPE_NO_MORE_TEARS, 1);
+
         DoCast(me, SPELL_SHA_RESIDUE, true);
-        me->DespawnOrUnsummon(0.2 * IN_MILLISECONDS);
+        me->DespawnOrUnsummon(200);
     }
 };
 
@@ -1081,16 +1176,6 @@ class spell_immerseus_split : public SpellScript
 
         caster->SendClearTarget(); // couldn`t call UNIT_FLAG_NOT_SELECTABLE cuz it`ll break DBM
 
-        // Trigger the mob summon missiles (85 yard radius).
-        uint8 shaPuddles = CAST_AI(boss_immerseus::boss_immerseusAI, caster->ToCreature()->AI())->shaPuddlesToSummon;
-        uint8 conPuddles = CAST_AI(boss_immerseus::boss_immerseusAI, caster->ToCreature()->AI())->contaminatedPuddlesToSummon;
-
-        for (uint8 i = 0; i < shaPuddles; i++)
-            caster->CastSpell(caster, SPELL_SPLIT_SHA_MISSILE, true);
-
-        for (uint8 i = 0; i < conPuddles; i++)
-            caster->CastSpell(caster, SPELL_SPLIT_CONTAM_MISSILE, true);
-
         // Handle Submerging.
         caster->CastSpell(caster, SPELL_SUBMERGE, false);
     }
@@ -1109,8 +1194,9 @@ class spell_immerseus_reform : public SpellScript
 
     void HandleScript(SpellEffIndex /*effIndex*/)
     {
-        if (Unit* caster = GetCaster())
-            CAST_AI(boss_immerseus::boss_immerseusAI, caster->ToCreature()->AI())->ChangePhase(PHASE_IMMERSEUS_NORMAL);
+        Creature* caster = GetCaster() ? GetCaster()->ToCreature() : nullptr;
+        if (caster && caster->GetEntry() == NPC_IMMERSEUS)
+            CAST_AI(boss_immerseus::boss_immerseusAI, caster->AI())->Reform();
     }
 
     void Register() override
@@ -1155,10 +1241,6 @@ class spell_immerseus_congealing : public AuraScript
         if (stackCount == 10 && caster->HealthAbovePct(99) && !caster->HasAura(SPELL_PURIFIED))
         {
             caster->CastSpell(caster, SPELL_PURIFIED, true);
-
-            // Set boss corruption to remove to +1.
-            if (Creature* Immerseus = ObjectAccessor::GetCreature(*caster, caster->GetInstanceScript() ? caster->GetInstanceScript()->GetGuidData(DATA_IMMERSEUS) : ObjectGuid::Empty))
-                CAST_AI(boss_immerseus::boss_immerseusAI, Immerseus->AI())->corruptionToRemove += 1;
 
             caster->CastSpell(caster, SPELL_PURIFIED_RESIDUE, true);
             caster->RemoveAurasDueToSpell(GetSpellInfo()->Id);
@@ -1214,8 +1296,7 @@ class spell_immerseus_sha_splash_eff : public AuraScript
 
     void OnPeriodic(AuraEffect const* /*aurEff*/)
     {
-        // why 5s duration?
-        if (Unit* owner = GetOwner()->ToUnit())
+        if (GetCaster())
             RefreshDuration();
     }
 
@@ -1251,7 +1332,8 @@ class spell_immersius_swelling_corruption : public AuraScript
     {
         if (Creature* owner = GetOwner()->ToCreature())
         {
-            uint8 stacks = owner->GetPower(POWER_ENERGY) % 2 == 0 ? owner->GetPower(POWER_ENERGY) / 2 : (owner->GetPower(POWER_ENERGY) - 1) / 2;
+            //uint8 stacks = owner->GetPower(POWER_ENERGY) % 2 == 0 ? owner->GetPower(POWER_ENERGY) / 2 : (owner->GetPower(POWER_ENERGY) - 1) / 2;
+            uint8 stacks = 10;
             SetStackAmount(stacks);
         }
     }
@@ -1435,8 +1517,10 @@ class spell_immerseus_seeping_sha_eff : public SpellScript
 
     void HandleEffectHitTarget(SpellEffIndex eff_idx)
     {
-        if (GetCaster() && GetCaster()->GetMap()->IsHeroic() && GetCaster()->HasAura(SPELL_SPLIT))
-            PreventHitEffect(eff_idx);
+        Creature* caster = GetCaster() ? GetCaster()->ToCreature() : nullptr;
+        if (caster && caster->GetEntry() == NPC_IMMERSEUS)
+            if (CAST_AI(boss_immerseus::boss_immerseusAI, caster->AI())->phase == PHASE_IMMERSEUS_SPLIT)
+                PreventHitEffect(eff_idx);
     }
 
     void Register() override
@@ -1457,37 +1541,9 @@ class spell_immersius_split_aura : public AuraScript
             SetDuration(3 * MINUTE * IN_MILLISECONDS);
     }
 
-    void HandleOnRemove(AuraEffect const* aureff, AuraEffectHandleModes /*mode*/)
-    {
-        if (aureff->GetBase()->GetDuration() > 0)
-            return;
-
-        if (Creature* owner = GetOwner()->ToCreature())
-        {
-            if (owner->GetEntry() != NPC_IMMERSEUS)
-                return;
-
-            // Remove not absorbed puddles & transform some of there
-            std::list<Creature*> puddles;
-            GetCreatureListWithEntryInGrid(puddles, owner, NPC_SHA_PUDDLE, 300.0f);
-            GetCreatureListWithEntryInGrid(puddles, owner, NPC_CONTAMINATED_PUDDLE, 300.0f);
-
-            puddles.remove_if([=](Creature* target) { return target && !target->IsAlive(); });
-
-            for (auto&& itr : puddles)
-            {
-                if (itr->GetEntry() == NPC_SHA_PUDDLE)
-                    itr->SummonCreature(NPC_TEARS_OF_THE_VALE, *itr, TEMPSUMMON_MANUAL_DESPAWN);
-
-                itr->DespawnOrUnsummon();
-            }
-        }
-    }
-
     void Register() override
     {
         OnEffectApply += AuraEffectApplyFn(spell_immersius_split_aura::HandleOnApply, EFFECT_0, SPELL_AURA_MOD_STUN, AURA_EFFECT_HANDLE_REAL);
-        OnEffectRemove += AuraEffectRemoveFn(spell_immersius_split_aura::HandleOnRemove, EFFECT_0, SPELL_AURA_MOD_STUN, AURA_EFFECT_HANDLE_REAL);
     }
 };
 
@@ -1496,36 +1552,17 @@ class spell_immerseus_sha_corruption_eff : public AuraScript
 {
     PrepareAuraScript(spell_immerseus_sha_corruption_eff);
 
-    void CalculateTick(AuraEffect const*, int32& damage)
+    void HandleEffectCalcAmount(AuraEffect const* /*aurEff*/, float& amount, bool& /*canBeRecalculated*/)
     {
-        if (Unit* owner = GetOwner()->ToUnit())
-        {
-            if (GetStackAmount() < 2)
-                return;
-
-            int32 calculatedAmount = 2500 * std::pow(3, GetStackAmount() - 1);
-            damage = calculatedAmount;
-        }
-    }
-
-    void HandleEffectCalcAmount(AuraEffect const* /*aurEff*/, float& amount, bool& canBeRecalculated)
-    {
-        if (Unit* owner = GetOwner()->ToUnit())
-        {
-            if (GetStackAmount() < 2)
-                return;
-
-            uint32 calculatedAmount = 2500 * std::pow(3, GetStackAmount() - 1);
-            amount = calculatedAmount;
-        }
-
-        canBeRecalculated = true;
+        uint8 const stacks = GetStackAmount();
+        // AuraEffect applies stacks after the per-stack amount is calculated.
+        if (stacks > ShaCorruptionDamageStackCap)
+            amount *= float(ShaCorruptionDamageStackCap) / stacks;
     }
 
     void Register() override
     {
         DoEffectCalcAmount += AuraEffectCalcAmountFn(spell_immerseus_sha_corruption_eff::HandleEffectCalcAmount, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE);
-        DoEffectCalcTickAmount += AuraEffectCalcTickAmountFn(spell_immerseus_sha_corruption_eff::CalculateTick, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE);
     }
 };
 
@@ -1544,14 +1581,15 @@ class sat_sha_splash : public IAreaTriggerAura
 
     void OnTriggeringApply(WorldObject* triggering) override
     {
-        if (Player* itr = triggering->ToPlayer())
-            itr->CastSpell(itr, SPELL_SHA_SPLASH_EFF, true);
+        if (Unit* source = GetCaster())
+            if (Player* player = triggering->ToPlayer())
+                source->AddAura(SPELL_SHA_SPLASH_EFF, player);
     }
 
     void OnTriggeringRemove(WorldObject* triggering) override
     {
-        if (Player* itr = triggering->ToPlayer())
-            itr->RemoveAurasDueToSpell(SPELL_SHA_SPLASH_EFF);
+        if (Player* player = triggering->ToPlayer())
+            player->RemoveAurasDueToSpell(SPELL_SHA_SPLASH_EFF, GetAreaTrigger()->GetCasterGUID());
     }
 };
 
@@ -1570,14 +1608,15 @@ class sat_immersius_swirl : public IAreaTriggerAura
 
     void OnTriggeringApply(WorldObject* triggering) override
     {
-        if (Player* itr = triggering->ToPlayer())
-            itr->CastSpell(itr, SPELL_SWIRL_SPRAY_EFF, true);
+        if (Unit* source = GetCaster())
+            if (Player* player = triggering->ToPlayer())
+                source->CastSpell(player, SPELL_SWIRL_SPRAY_EFF, true);
     }
 
     void OnTriggeringRemove(WorldObject* triggering) override
     {
-        if (Player* itr = triggering->ToPlayer())
-            itr->RemoveAurasDueToSpell(SPELL_SWIRL_SPRAY_EFF);
+        if (Player* player = triggering->ToPlayer())
+            player->RemoveAurasDueToSpell(SPELL_SWIRL_SPRAY_EFF, GetAreaTrigger()->GetCasterGUID());
     }
 };
 
@@ -1603,26 +1642,9 @@ class sat_immersius_seeping_sha : public IAreaTriggerAura
     }
 };
 
-// 1018. Summoned by 143309 - Swirl
-class sat_immersius_main_swirl : public IAreaTriggerAura
+// 1018. Swirl visual. The boss checks hits against the moving beam.
+class sat_immersius_main_swirl : public IAreaTrigger
 {
-    bool CheckTriggering(WorldObject* triggering) override
-    {
-        return triggering && triggering->ToPlayer() && triggering->ToPlayer()->IsAlive() && GetCaster() && GetCaster()->HasInArc(M_PI / 6, triggering->ToPlayer(), 3.0f) && triggering->ToPlayer()->GetPositionZ() < 248.0f;
-    }
-
-    void OnTriggeringApply(WorldObject* triggering) override
-    {
-        if (Player* itr = triggering->ToPlayer())
-            if (Unit* caster = GetCaster())
-                caster->CastSpell(itr, SPELL_SWIRL_EFF, true);
-    }
-
-    void OnTriggeringRemove(WorldObject* triggering) override
-    {
-        if (Player* itr = triggering->ToPlayer())
-            itr->RemoveAurasDueToSpell(SPELL_SWIRL_EFF);
-    }
 };
 
 void AddSC_immerseus()

@@ -1271,6 +1271,9 @@ uint32 Unit::DealDamage(Unit* victim, uint32 damage, CleanDamage const* cleanDam
         }
     }
 
+    if (damage && this != victim && damagetype != NODAMAGE && damagetype != SELF_DAMAGE)
+        sScriptMgr->OnDamageApplied(this, victim, std::min(damage, health));
+
     TC_LOG_DEBUG("entities.unit", "DealDamageEnd returned %d damage", damage);
 
     return damage;

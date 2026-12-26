@@ -413,6 +413,7 @@ public:
 
     // Called when a unit deals damage to another unit
     virtual void OnDamage(Unit* /*attacker*/, Unit* /*victim*/, uint32& /*damage*/) { }
+    virtual void OnDamageApplied(Unit* /*attacker*/, Unit* /*victim*/, uint32 /*damage*/) {}
 
     // Called when DoT's Tick Damage is being Dealt
     // #793: SpellInfo added, same signature as AC's UnitScript::ModifyPeriodicDamageAurasTick (also called for periodic heal ticks, like AC)
@@ -1281,6 +1282,7 @@ public: /* UnitScript */
 
     void OnHeal(Unit* healer, Unit* reciever, uint32& gain);
     void OnDamage(Unit* attacker, Unit* victim, uint32& damage);
+    void OnDamageApplied(Unit* attacker, Unit* victim, uint32 damage);
     void ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo);
     void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage);
     void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* spellInfo);

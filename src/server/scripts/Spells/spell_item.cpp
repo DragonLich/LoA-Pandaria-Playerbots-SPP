@@ -3993,6 +3993,49 @@ class spell_item_soo_trinket_aoe_effect : public SpellScript
     }
 };
 
+// Sanguine Prism (900582)
+class spell_item_sanguine_prism : public UnitScript
+{
+public:
+    spell_item_sanguine_prism() : UnitScript("spell_item_sanguine_prism") { }
+
+    void OnDamageApplied(Unit* attacker, Unit* /*victim*/, uint32 damage) override
+    {
+        Player* player = attacker->ToPlayer();
+        if (!player || !player->IsAlive() || player->IsFullHealth())
+            return;
+
+        if (!HasPrismEquipped(*player))
+            return;
+
+        SpellInfo const* heal = sSpellMgr->GetSpellInfo(146347);
+        if (!heal || !heal->Effects[EFFECT_1].IsEffect(SPELL_EFFECT_DUMMY))
+            return;
+
+        int32 const percent = heal->Effects[EFFECT_1].BasePoints;
+        if (percent <= 0 || percent > 100)
+            return;
+
+        uint32 amount = uint32(uint64(damage) * uint32(percent) / 100);
+        if (!amount)
+            return;
+
+        amount = player->SpellHealingBonusTaken(player, heal, EFFECT_0, amount, HEAL);
+        player->HealBySpell(player, heal, amount);
+    }
+
+private:
+    static bool HasPrismEquipped(Player const& player)
+    {
+        for (auto slot : { EQUIPMENT_SLOT_TRINKET1, EQUIPMENT_SLOT_TRINKET2 })
+            if (Item const* item = player.GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                if (item->GetEntry() == 900582 && !item->IsBroken())
+                    return true;
+
+        return false;
+    }
+};
+
 // 146346 - Life Steal
 class spell_item_juggernauts_focusing_crystal : public AuraScript
 {
@@ -4885,6 +4928,7 @@ class spell_item_tentacle_mind_flay : public AuraScript
 
 void AddSC_item_spell_scripts()
 {
+    new spell_item_sanguine_prism();
     // 23074 Arcanite Dragonling
     new spell_item_trigger_spell("spell_item_arcanite_dragonling", SPELL_ARCANITE_DRAGONLING);
     // 23133 Gnomish Battle Chicken
