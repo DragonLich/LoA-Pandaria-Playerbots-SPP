@@ -18,6 +18,7 @@
 #include "ObjectMgr.h"
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
+#include "ScriptedGossip.h"
 #include "SpellScript.h"
 #include "SpellAuraEffects.h"
 #include "SpellAuras.h"
@@ -36,8 +37,13 @@
 #include "Map.h"
 #include "VehicleDefines.h"
 #include "SpellInfo.h"
+#include "SpellMgr.h"
+#include "WorldSession.h"
 #include "MoveSplineInit.h"
 #include "siege_of_orgrimmar.h"
+
+#include <algorithm>
+#include <cmath>
 
 enum Yells
 {
@@ -166,7 +172,7 @@ enum Spells
     SPELL_EXPEL_CORRUPTION_REALM = 145064,
     SPELL_EXPELLED_CORRUPTION_EFF = 144547, // Damage to the target in the Expelled Corruption's path.
 
-    SPELL_RESIDUAL_CORUPTION     = 145052, // Gives Corruption and triggers below.
+    SPELL_RESIDUAL_CORRUPTION     = 145052, // Gives Corruption and triggers below.
     SPELL_RESIDUAL_CORRUPTION_A  = 145074, // Cast time, spawn effect on NPC and adds periodic dmg aura. Creates Areatrigger 1107, despawns NPC @ touch + 25 C.
     SPELL_RESIDUAL_CORRUPTION_D  = 145073,  // Damage to all players.
 
@@ -245,6 +251,9 @@ enum Events
     // Helpers
     EVENT_FIRE_BALL,
     EVENT_THREATING_STRIKE,
+
+    EVENT_SOLO_END_BEAM,
+    EVENT_SOLO_SECOND_WAVE,
 };
 
 enum Actions
@@ -328,6 +337,152 @@ const std::map<uint32, std::array<int32, 2>> invPurificationType =
     { ROLES_TANK,   { 1, -15 } },
     { ROLES_HEALER, { 0, 30  } },
 };
+
+namespace
+{
+    constexpr uint32 DATA_SOLO_NORUSHEN = 100010;
+    constexpr uint32 DATA_SOLO_ENTER_TRIAL = 100011;
+    constexpr uint32 DATA_SOLO_TRIAL = 100012;
+    constexpr uint32 DATA_SOLO_HEAL_READY = 100013;
+    constexpr uint32 DATA_SOLO_HEAL_FAILED = 100014;
+    constexpr uint32 DATA_SOLO_RESIDUAL_READY = 100015;
+    constexpr uint32 DATA_SOLO_RESIDUAL_CONSUMED = 100016;
+    constexpr uint32 DATA_SOLO_SOAK_RESIDUAL = 100017;
+
+    constexpr uint32 SoloTrialPhaseMask = 2;
+    constexpr uint32 SoloTrialTimeout = 50000;
+    constexpr uint32 SoloTankDuration = 28000;
+    constexpr uint32 SoloHealerDuration = 30000;
+    constexpr float SoloHealerHealthPct = 60.0f;
+    constexpr uint32 SoloBeamWarning = 2000;
+    constexpr uint32 SoloBeamDuration = 14000;
+    constexpr float SoloBeamRadius = 40.0f;
+    constexpr float SoloBeamHalfWidth = 2.5f;
+    constexpr float SoloArenaLimit = 58.5f;
+    constexpr uint32 SoloBerserkTime = 7 * MINUTE * IN_MILLISECONDS;
+    constexpr uint32 SoloCorruptionDuration = 18000;
+    constexpr int32 SoloIcyFearDamage = 17000;
+    constexpr int32 SoloAngerDamage = 95000;
+    constexpr int32 SoloResidualDamage = 22000;
+    constexpr uint32 SoloResidualGrace = 1800;
+
+    enum class SoloPhase : uint8
+    {
+        Inactive,
+        FirstOrb,
+        FirstTrial,
+        FirstCombat,
+        SecondPending,
+        SecondOrb,
+        SecondTrial,
+        SecondCombat
+    };
+
+    bool IsSoloTrial(SoloPhase phase)
+    {
+        return phase == SoloPhase::FirstTrial || phase == SoloPhase::SecondTrial;
+    }
+
+    CreatureAI* GetAmalgamAI(WorldObject& source)
+    {
+        if (InstanceScript* instance = source.GetInstanceScript())
+            if (Creature* amalgam = ObjectAccessor::GetCreature(source, instance->GetGuidData(NPC_AMALGAM_OF_CORRUPTION)))
+                if (amalgam->IsAIEnabled)
+                    return amalgam->AI();
+        return nullptr;
+    }
+
+    bool IsSoloNorushen(WorldObject& source)
+    {
+        if (CreatureAI* ai = GetAmalgamAI(source))
+            return ai->GetData(DATA_SOLO_NORUSHEN);
+        return false;
+    }
+
+    void CastTrialAttack(Unit& caster, Unit& target, uint32 spellId, TriggerCastFlags triggerFlags)
+    {
+        CreatureAI* amalgamAI = GetAmalgamAI(caster);
+        if (amalgamAI && amalgamAI->GetData(DATA_SOLO_TRIAL))
+        {
+            CustomSpellValues values;
+            values.SetMultiplier(3.0f);
+            caster.CastCustomSpell(spellId, values, &target, triggerFlags);
+        }
+        else
+            caster.CastSpell(&target, spellId, triggerFlags);
+    }
+
+    uint32 GetSoloTrialAura(uint32 role)
+    {
+        if (role == ROLES_TANK)
+            return SPELL_TEST_OF_CONFIDENCE_TK;
+        if (role == ROLES_HEALER)
+            return SPELL_TEST_OF_RELIANCE_HEAL;
+        return SPELL_TEST_OF_SERENITY_DPS;
+    }
+
+    void SetSoloCreatureStats(Creature& creature, uint32 health, float minWeaponDamage = 0.0f, float maxWeaponDamage = 0.0f)
+    {
+        creature.SetMaxHealth(health);
+        creature.SetHealth(health);
+        if (maxWeaponDamage > 0.0f)
+        {
+            creature.SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, minWeaponDamage);
+            creature.SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, maxWeaponDamage);
+            creature.UpdateDamagePhysical(BASE_ATTACK);
+        }
+    }
+
+    Position SoloPosition(Creature const& boss, float angle, float radius)
+    {
+        return { boss.GetPositionX() + std::cos(angle) * radius, boss.GetPositionY() + std::sin(angle) * radius,
+            boss.GetPositionZ(), Position::NormalizeOrientation(angle + float(M_PI)) };
+    }
+
+    bool IsOnSoloBeam(Position const& center, Position const& end, Position const& point)
+    {
+        float const dx = end.GetPositionX() - center.GetPositionX();
+        float const dy = end.GetPositionY() - center.GetPositionY();
+        float const px = point.GetPositionX() - center.GetPositionX();
+        float const py = point.GetPositionY() - center.GetPositionY();
+        float const lengthSquared = dx * dx + dy * dy;
+        float const projection = px * dx + py * dy;
+        if (lengthSquared <= 0.0f || projection < 0.0f || projection > lengthSquared)
+            return false;
+
+        float const cross = px * dy - py * dx;
+        return cross * cross <= SoloBeamHalfWidth * SoloBeamHalfWidth * lengthSquared;
+    }
+
+    bool ClampSoloThreshold(uint32 health, uint32 threshold, uint32& damage)
+    {
+        uint32 const remaining = health > threshold ? health - threshold : 0;
+        if (!damage || damage < remaining)
+            return false;
+
+        damage = remaining;
+        return true;
+    }
+
+    void SetSoloCorruption(Player& player, int32 value, bool purified)
+    {
+        player.SetPower(POWER_ALTERNATE_POWER, value);
+        if (AuraEffect* penalty = player.GetAuraEffect(SPELL_CORRUPTION_BAR, EFFECT_1))
+            penalty->SetAmount(0);
+
+        if (!purified)
+        {
+            player.RemoveAurasDueToSpell(SPELL_PURIFIED_DMG_INCREASE);
+            return;
+        }
+
+        if (!player.HasAura(SPELL_PURIFIED_DMG_INCREASE))
+            player.AddAura(SPELL_PURIFIED_DMG_INCREASE, &player);
+
+        if (AuraEffect* bonus = player.GetAuraEffect(SPELL_PURIFIED_DMG_INCREASE, EFFECT_3))
+            bonus->ChangeAmount(std::max<int32>(0, 25 - value * 10 / CORRUPTION_LEVEL_LOW));
+    }
+}
 
 // Norushen 71965.
 class boss_norushen : public CreatureScript
@@ -507,7 +662,10 @@ class boss_norushen : public CreatureScript
                             {
                                 amalgam->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_PACIFIED);
                                 amalgam->SetReactState(REACT_AGGRESSIVE);
-                                amalgam->SetInCombatWithZone();
+                                if (instance && instance->instance->GetPlayersCountExceptGMs() == 1 && amalgam->IsAIEnabled)
+                                    amalgam->AI()->DoZoneInCombat(amalgam, 100.0f);
+                                else
+                                    amalgam->SetInCombatWithZone();
                             }
                             break;
                         // Outro.
@@ -531,16 +689,16 @@ class boss_norushen : public CreatureScript
             if (creature->IsQuestGiver())
                 player->PrepareQuestMenu(creature->GetGUID());
 
-            player->ADD_GOSSIP_ITEM_DB(15762, 0, GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + 1);
+            AddGossipItemFor(player, 15762, 0, GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + 1);
 
-            player->SEND_GOSSIP_MENU(player->GetGossipTextId(creature), creature->GetGUID());
+            SendGossipMenuFor(player, player->GetGossipTextId(creature), creature);
             return true;
         }
 
         bool OnGossipSelect(Player* player, Creature* creature, uint32 sender, uint32 action) override
         {
-            player->PlayerTalkClass->ClearMenus();
-            player->CLOSE_GOSSIP_MENU();
+            ClearGossipMenuFor(player);
+            CloseGossipMenuFor(player);
 
             switch (action)
             {
@@ -582,6 +740,19 @@ class boss_amalgam_of_corruption : public CreatureScript
             float x, y;
             int32 lastReceive;
             uint32 hasAchieved;
+            SoloPhase soloPhase = SoloPhase::Inactive;
+            ObjectGuid soloPlayer;
+            ObjectGuid soloOrb;
+            ObjectGuid soloBeam;
+            uint32 soloOriginalPhase = 1;
+            uint32 soloTrialAura = 0;
+            uint32 soloTrialRole = ROLES_DPS;
+            uint32 soloTrialTime = 0;
+            uint32 soloCombatTime = 0;
+            uint32 soloCorruptionDecay = SoloCorruptionDuration;
+            bool soloSecondWaveQueued = false;
+            bool soloSecondWaveSpawned = false;
+            std::vector<ObjectGuid> soloTrialCreatures;
 
             uint8 GetLookWithinRealmsCount()
             {
@@ -597,6 +768,17 @@ class boss_amalgam_of_corruption : public CreatureScript
                 x = 0.0f; y = 0.0f;
                 lastReceive = 40;
                 hasAchieved = 1;
+                soloPhase = SoloPhase::Inactive;
+                soloPlayer.Clear();
+                soloOrb.Clear();
+                soloBeam.Clear();
+                soloTrialAura = 0;
+                soloTrialTime = 0;
+                soloCombatTime = 0;
+                soloCorruptionDecay = SoloCorruptionDuration;
+                soloSecondWaveQueued = false;
+                soloSecondWaveSpawned = false;
+                soloTrialCreatures.clear();
 
                 invOrbPosType.clear();
                 orbDictionary.clear();
@@ -623,11 +805,23 @@ class boss_amalgam_of_corruption : public CreatureScript
 
             void JustEngagedWith(Unit* /*who*/) override
             {
+                if (soloPhase != SoloPhase::Inactive)
+                    return;
+
                 if (Creature* quarantinMeasure = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_QUARANTINE_MEASURES) : ObjectGuid::Empty))
                     quarantinMeasure->SetInCombatWithZone();
 
                 if (Creature* norushen = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_NORUSHEN) : ObjectGuid::Empty))
                     norushen->SetInCombatWithZone();
+
+                if (instance && instance->instance->GetPlayersCountExceptGMs() == 1)
+                    for (auto const& reference : instance->instance->GetPlayers())
+                        if (Player* player = reference.GetSource())
+                            if (player->IsAlive() && !player->IsGameMaster())
+                            {
+                                StartSoloEncounter(*player);
+                                return;
+                            }
 
                 DoCast(me, SPELL_ICY_FEAR_AURA, true);
                 me->AddAura(SPELL_AMALGAM, me);
@@ -677,7 +871,31 @@ class boss_amalgam_of_corruption : public CreatureScript
                 summons.Summon(summon);
                 summon->setActive(true);
 
-                summon->SetInCombatWithZone();
+                if (soloPhase == SoloPhase::Inactive)
+                    summon->SetInCombatWithZone();
+            }
+
+            void SummonedCreatureDespawn(Creature* summon) override
+            {
+                summons.Despawn(summon);
+            }
+
+            void SetGUID(ObjectGuid guid, int32 type) override
+            {
+                if (guid != soloPlayer)
+                    return;
+
+                if (Player* player = ObjectAccessor::GetPlayer(*me, guid))
+                {
+                    if (type == DATA_SOLO_ENTER_TRIAL)
+                        StartSoloTrial(*player);
+                    else if (type == DATA_SOLO_SOAK_RESIDUAL && soloPhase == SoloPhase::SecondCombat)
+                    {
+                        SetSoloCorruption(*player, std::min<int32>(CORRUPTION_LEVEL_FULL,
+                            player->GetPower(POWER_ALTERNATE_POWER) + CORRUPTION_LEVEL_LOW), true);
+                        soloCorruptionDecay = SoloCorruptionDuration;
+                    }
+                }
             }
 
             void SetData(uint32 type, uint32 data) override
@@ -685,7 +903,8 @@ class boss_amalgam_of_corruption : public CreatureScript
                 switch (type)
                 {
                     case TYPE_ORB_POS:
-                        invOrbPosType.find(data)->second = 0;
+                        if (auto slot = invOrbPosType.find(data); slot != invOrbPosType.end())
+                            slot->second = 0;
                         break;
                     case TYPE_LIGHT_ORB:
                         orbDictionary.find(data)->second[1] = 1;
@@ -708,11 +927,18 @@ class boss_amalgam_of_corruption : public CreatureScript
                         for (auto&& itr : orbDictionary)
                             if (!itr.second[1])
                                 return itr.first;
+                        return 0;
                     }
                     case TYPE_NONE_SHALL_PASS:
                         return hasAchieved;
+                    case DATA_SOLO_NORUSHEN:
+                        return soloPhase != SoloPhase::Inactive;
+                    case DATA_SOLO_TRIAL:
+                        return IsSoloTrial(soloPhase);
                     default:
-                        return orbDictionary.find(type)->second[0];
+                        if (auto slot = orbDictionary.find(type); slot != orbDictionary.end())
+                            return slot->second[0];
+                        return 0;
                 }
                 return 0;
             }
@@ -721,6 +947,13 @@ class boss_amalgam_of_corruption : public CreatureScript
 
             void EnterEvadeMode(EvadeReason why = EVADE_REASON_OTHER) override
             {
+                if (soloPhase != SoloPhase::Inactive)
+                {
+                    StopSoloArena();
+                    if (Player* player = ObjectAccessor::GetPlayer(*me, soloPlayer))
+                        RemoveSoloTrial(*player);
+                }
+
                 me->RemoveAllAuras();
                 me->RemoveAllAreasTrigger();
 
@@ -754,10 +987,10 @@ class boss_amalgam_of_corruption : public CreatureScript
                         quarantinMeasure->CombatStop(true);
                     }
 
-                    // Restore Phase Mask
-                    for (auto&& itr : instance->instance->GetPlayers())
-                        if (Player* player = itr.GetSource())
-                            player->SetPhaseMask(1, true);
+                    if (soloPhase == SoloPhase::Inactive)
+                        for (auto&& itr : instance->instance->GetPlayers())
+                            if (Player* player = itr.GetSource())
+                                player->SetPhaseMask(1, true);
 
                     instance->DoSetAlternatePowerOnPlayers(0);
                 }
@@ -768,6 +1001,13 @@ class boss_amalgam_of_corruption : public CreatureScript
 
             void JustDied(Unit* /*killer*/) override
             {
+                if (soloPhase != SoloPhase::Inactive)
+                {
+                    StopSoloBeam();
+                    if (Player* player = ObjectAccessor::GetPlayer(*me, soloPlayer))
+                        RemoveSoloTrial(*player);
+                }
+
                 me->RemoveAllAreasTrigger();
 
                 if (instance)
@@ -795,10 +1035,10 @@ class boss_amalgam_of_corruption : public CreatureScript
                         quarantinMeasure->CombatStop(true);
                     }
 
-                    // Restore Phase Mask
-                    for (auto&& itr : instance->instance->GetPlayers())
-                        if (Player* player = itr.GetSource())
-                            player->SetPhaseMask(1, true);
+                    if (soloPhase == SoloPhase::Inactive)
+                        for (auto&& itr : instance->instance->GetPlayers())
+                            if (Player* player = itr.GetSource())
+                                player->SetPhaseMask(1, true);
 
                     instance->DoSetAlternatePowerOnPlayers(0);
                 }
@@ -813,6 +1053,19 @@ class boss_amalgam_of_corruption : public CreatureScript
 
             void DamageTaken(Unit* attacker, uint32& damage) override
             {
+                if (soloPhase != SoloPhase::Inactive)
+                {
+                    Player* owner = attacker ? attacker->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+                    if (!owner || owner->GetGUID() != soloPlayer)
+                    {
+                        damage = 0;
+                        return;
+                    }
+
+                    HandleSoloDamage(damage);
+                    return;
+                }
+
                 // Handle Frayed aura addition and mechanic.
                 if (me->HealthBelowPct(50) && !me->HasAura(SPELL_FRAYED))
                 {
@@ -829,6 +1082,12 @@ class boss_amalgam_of_corruption : public CreatureScript
 
             void UpdateAI(uint32 diff) override
             {
+                if (soloPhase != SoloPhase::Inactive)
+                {
+                    UpdateSoloEncounter(diff);
+                    return;
+                }
+
                 if (!UpdateVictim())
                     return;
 
@@ -912,7 +1171,341 @@ class boss_amalgam_of_corruption : public CreatureScript
                 DoMeleeAttackIfReady();
             }
 
-            private:
+        private:
+            void StartSoloEncounter(Player& player)
+            {
+                soloPlayer = player.GetGUID();
+                soloOriginalPhase = player.GetPhaseMask();
+                me->setRegeneratingHealth(false);
+                player.AddAura(SPELL_CORRUPTION_BAR, &player);
+                OpenSoloTrial(false);
+                if (instance)
+                    instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
+
+                me->setActive(true, ActiveFlags::InCombat);
+            }
+
+            void OpenSoloTrial(bool second)
+            {
+                soloPhase = second ? SoloPhase::SecondOrb : SoloPhase::FirstOrb;
+                soloOrb.Clear();
+                StopSoloArena();
+                if (Player* player = ObjectAccessor::GetPlayer(*me, soloPlayer))
+                    SetSoloCorruption(*player, second ? CORRUPTION_LEVEL_MED : CORRUPTION_LEVEL_HIGH, false);
+                me->TextEmote("Click the Purifying Light to enter your trial.", nullptr, true);
+            }
+
+            void SpawnSoloTrialOrb(Player& player)
+            {
+                if (ObjectAccessor::GetCreature(*me, soloOrb))
+                    return;
+
+                float const angle = me->GetAngle(&player) + float(M_PI / 6.0);
+                if (Creature* orb = me->SummonCreature(NPC_PURIFYING_LIGHT, SoloPosition(*me, angle, 12.0f), TEMPSUMMON_MANUAL_DESPAWN))
+                    soloOrb = orb->GetGUID();
+            }
+
+            bool StartSoloTrial(Player& player)
+            {
+                if (player.GetGUID() != soloPlayer || !player.IsAlive() || player.IsGameMaster() ||
+                    (soloPhase != SoloPhase::FirstOrb && soloPhase != SoloPhase::SecondOrb))
+                    return false;
+
+                bool const second = soloPhase == SoloPhase::SecondOrb;
+                soloPhase = second ? SoloPhase::SecondTrial : SoloPhase::FirstTrial;
+                soloTrialTime = 0;
+                soloTrialCreatures.clear();
+                soloTrialRole = player.GetRoleForGroup(player.GetTalentSpecialization());
+                soloTrialAura = GetSoloTrialAura(soloTrialRole);
+
+                player.UnsummonPetTemporaryIfAny();
+                player.SetPhaseMask(SoloTrialPhaseMask, true);
+                player.CastSpell(&player, SPELL_LOOK_WITHIN_1, true);
+                // Keep the intended mask even if the client phase aura has no spell script binding.
+                player.SetPhaseMask(SoloTrialPhaseMask, true);
+                player.ResummonPetTemporaryUnSummonedIfAny();
+                player.CastSpell(&player, soloTrialAura, true);
+                SetSoloCorruption(player, second ? CORRUPTION_LEVEL_MED : CORRUPTION_LEVEL_HIGH, false);
+
+                bool spawned = false;
+                float const facing = me->GetAngle(&player);
+                if (soloTrialRole == ROLES_TANK)
+                {
+                    player.GetSession()->SendNotification("Survive for 28 seconds. Interrupt Hurl Corruption and dodge Titanic Smash.");
+                    spawned = SpawnSoloTrialCreature(player, NPC_TITANIC_CORRUPTION, facing, 6.0f, 12000000, 17000.0f, 23000.0f);
+                }
+                else if (soloTrialRole == ROLES_HEALER)
+                {
+                    player.GetSession()->SendNotification("Keep all three allies alive and above 60%% health at the end of 30 seconds.");
+                    spawned = SpawnSoloTrialCreature(player, NPC_GREATER_CORRUPTION, facing, 5.0f, 18000000, 15000.0f, 21000.0f);
+                }
+                else
+                {
+                    player.GetSession()->SendNotification("Defeat the Manifestation and both Essences. Attack the Essences from behind.");
+                    spawned = SpawnSoloTrialCreature(player, NPC_MANIFEST_OF_CORRUPTION_L, facing, 7.0f, 2700000);
+                    spawned = SpawnSoloTrialCreature(player, NPC_ESSENCE_OF_CORRUPTION_L, facing + 1.65f, 14.0f, 1100000) && spawned;
+                    spawned = SpawnSoloTrialCreature(player, NPC_ESSENCE_OF_CORRUPTION_L, facing - 1.65f, 14.0f, 1100000) && spawned;
+                }
+
+                if (!spawned)
+                {
+                    // The click handler still owns the orb until this call returns.
+                    soloTrialTime = SoloTrialTimeout;
+                }
+
+                return true;
+            }
+
+            bool SpawnSoloTrialCreature(Player& player, uint32 entry, float angle, float radius, uint32 health,
+                float minWeaponDamage = 0.0f, float maxWeaponDamage = 0.0f)
+            {
+                Creature* summon = player.SummonCreature(entry, SoloPosition(*me, angle, radius), TEMPSUMMON_MANUAL_DESPAWN);
+                if (!summon)
+                    return false;
+
+                summons.Summon(summon);
+                summon->setActive(true);
+                soloTrialCreatures.push_back(summon->GetGUID());
+                SetSoloCreatureStats(*summon, health, minWeaponDamage, maxWeaponDamage);
+                if (entry == NPC_TITANIC_CORRUPTION && !summon->GetVictim() && summon->IsAIEnabled)
+                    summon->AI()->AttackStart(&player);
+                return true;
+            }
+
+            void UpdateSoloTrial(Player& player, uint32 diff)
+            {
+                soloTrialTime += diff;
+                if (soloTrialTime >= SoloTrialTimeout || !player.InSamePhase(SoloTrialPhaseMask))
+                {
+                    FinishSoloTrial(player, false);
+                    return;
+                }
+
+                if (soloTrialRole == ROLES_HEALER)
+                {
+                    Creature* greater = ObjectAccessor::GetCreature(*me, soloTrialCreatures.front());
+                    if (!greater || !greater->IsAIEnabled || greater->AI()->GetData(DATA_SOLO_HEAL_FAILED))
+                        FinishSoloTrial(player, false);
+                    else if (soloTrialTime >= SoloHealerDuration)
+                        FinishSoloTrial(player, greater->AI()->GetData(DATA_SOLO_HEAL_READY));
+                    return;
+                }
+
+                bool const defeated = std::none_of(soloTrialCreatures.begin(), soloTrialCreatures.end(), [this](ObjectGuid const& guid)
+                {
+                    Creature* creature = ObjectAccessor::GetCreature(*me, guid);
+                    return creature && creature->IsAlive();
+                });
+
+                if (defeated || (soloTrialRole == ROLES_TANK && soloTrialTime >= SoloTankDuration))
+                    FinishSoloTrial(player, true);
+            }
+
+            void RemoveSoloTrial(Player& player)
+            {
+                for (ObjectGuid const& guid : soloTrialCreatures)
+                    if (Creature* summon = ObjectAccessor::GetCreature(*me, guid))
+                        summon->DespawnOrUnsummon();
+                soloTrialCreatures.clear();
+                for (uint32 entry : { NPC_LEVEN_DAWNBLADE_GC, NPC_ROOK_STONETOE_GC, NPC_SUN_TENDERHEART_GC })
+                    summons.DespawnEntry(entry);
+
+                if (soloTrialAura)
+                    player.RemoveAurasDueToSpell(soloTrialAura);
+                player.RemoveAurasDueToSpell(SPELL_LOOK_WITHIN_1);
+                player.SetPhaseMask(soloOriginalPhase, true);
+                player.ResummonPetTemporaryUnSummonedIfAny();
+                soloTrialAura = 0;
+            }
+
+            void FinishSoloTrial(Player& player, bool success)
+            {
+                bool const second = soloPhase == SoloPhase::SecondTrial;
+                RemoveSoloTrial(player);
+                if (!success)
+                {
+                    player.GetSession()->SendNotification("The trial failed. You can try again at the Purifying Light.");
+                    OpenSoloTrial(second);
+                    return;
+                }
+
+                soloPhase = second ? SoloPhase::SecondCombat : SoloPhase::FirstCombat;
+                soloCorruptionDecay = SoloCorruptionDuration;
+                SetSoloCorruption(player, CORRUPTION_LEVEL_NONE, true);
+                player.GetSession()->SendNotification("You are purified. Prepare to face the Amalgam.");
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_PACIFIED);
+                me->SetReactState(REACT_AGGRESSIVE);
+                AttackStart(&player);
+                me->SetInCombatWith(&player);
+                player.SetInCombatWith(me);
+                DoCast(me, SPELL_ICY_FEAR_AURA, true);
+
+                events.ScheduleEvent(EVENT_UNLEASHED_ANGER, 11000);
+                events.ScheduleEvent(EVENT_BLIND_HATRED, second ? 12000 : 16000);
+                if (second)
+                    SpawnSoloWave(player);
+            }
+
+            void StopSoloBeam()
+            {
+                if (Creature* beam = ObjectAccessor::GetCreature(*me, soloBeam))
+                    beam->DespawnOrUnsummon();
+                soloBeam.Clear();
+                me->RemoveAurasDueToSpell(SPELL_BLIND_HATRED_PERIODIC);
+                me->RemoveAurasDueToSpell(SPELL_BLIND_HATRED);
+                if (Creature* quarantine = ObjectAccessor::GetCreature(*me, instance->GetGuidData(NPC_QUARANTINE_MEASURES)))
+                {
+                    quarantine->RemoveAurasDueToSpell(SPELL_BLIND_HATRED_PERIODIC);
+                    quarantine->RemoveAurasDueToSpell(SPELL_BLIND_HATRED);
+                }
+            }
+
+            void StopSoloArena()
+            {
+                events.Reset();
+                StopSoloBeam();
+                me->RemoveAurasDueToSpell(SPELL_ICY_FEAR_AURA);
+                me->InterruptNonMeleeSpells(true);
+                me->AttackStop();
+                me->SetReactState(REACT_PASSIVE);
+                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_PACIFIED);
+            }
+
+            void StartSoloBeam(Player& player)
+            {
+                float const angle = me->GetAngle(&player);
+                if (Creature* beam = me->SummonCreature(NPC_BLIND_HATRED, SoloPosition(*me, angle, SoloBeamRadius), TEMPSUMMON_MANUAL_DESPAWN))
+                {
+                    soloBeam = beam->GetGUID();
+                    me->TextEmote("Blind Hatred will sweep the room. Get away from the beam!", nullptr, true);
+                    DoCast(me, SPELL_BLIND_HATRED, true);
+                    if (Creature* quarantine = ObjectAccessor::GetCreature(*me, instance->GetGuidData(NPC_QUARANTINE_MEASURES)))
+                        quarantine->CastSpell(quarantine, SPELL_BLIND_HATRED, true);
+
+                    events.ScheduleEvent(EVENT_SOLO_END_BEAM, SoloBeamWarning + SoloBeamDuration);
+                    events.ScheduleEvent(EVENT_BLIND_HATRED, 50000);
+                }
+                else
+                    events.ScheduleEvent(EVENT_BLIND_HATRED, 3000);
+            }
+
+            void SpawnSoloWave(Player& player)
+            {
+                float const angle = me->GetAngle(&player) + float(M_PI / 3.0);
+                if (Creature* add = me->SummonCreature(NPC_MANIFEST_OF_CORRUPTION_N, SoloPosition(*me, angle, 13.0f), TEMPSUMMON_MANUAL_DESPAWN))
+                    SetSoloCreatureStats(*add, 1250000, 9000.0f, 14000.0f);
+                if (Creature* add = me->SummonCreature(NPC_ESSENCE_OF_CORRUPTION_N, SoloPosition(*me, angle - float(M_PI * 2.0 / 3.0), 16.0f), TEMPSUMMON_MANUAL_DESPAWN))
+                    SetSoloCreatureStats(*add, 500000);
+                me->TextEmote("Unleashed Corruption enters the room!", nullptr, true);
+            }
+
+            void UpdateSoloEncounter(uint32 diff)
+            {
+                Player* player = ObjectAccessor::GetPlayer(*me, soloPlayer);
+                if (!player || !player->IsAlive() || player->IsGameMaster() || me->GetExactDist2d(player) > SoloArenaLimit)
+                {
+                    EnterEvadeMode();
+                    return;
+                }
+
+                if (soloPhase == SoloPhase::FirstOrb || soloPhase == SoloPhase::SecondOrb)
+                {
+                    SpawnSoloTrialOrb(*player);
+                    return;
+                }
+
+                if (IsSoloTrial(soloPhase))
+                {
+                    UpdateSoloTrial(*player, diff);
+                    return;
+                }
+
+                if (soloPhase == SoloPhase::SecondPending)
+                {
+                    OpenSoloTrial(true);
+                    SpawnSoloTrialOrb(*player);
+                    return;
+                }
+
+                soloCombatTime += diff;
+                if (soloCombatTime >= SoloBerserkTime)
+                {
+                    me->Kill(player, true, sSpellMgr->GetSpellInfo(SPELL_QUARANTINE_MEASURES));
+                    return;
+                }
+
+                if (player->GetPower(POWER_ALTERNATE_POWER) > 0)
+                {
+                    if (soloCorruptionDecay <= diff)
+                    {
+                        SetSoloCorruption(*player, std::max<int32>(0, player->GetPower(POWER_ALTERNATE_POWER) - CORRUPTION_LEVEL_LOW), true);
+                        soloCorruptionDecay = SoloCorruptionDuration;
+                    }
+                    else
+                        soloCorruptionDecay -= diff;
+                }
+
+                events.Update(diff);
+                while (uint32 eventId = events.ExecuteEvent())
+                {
+                    switch (eventId)
+                    {
+                        case EVENT_BLIND_HATRED:
+                            StartSoloBeam(*player);
+                            break;
+                        case EVENT_SOLO_END_BEAM:
+                            StopSoloBeam();
+                            me->InterruptNonMeleeSpells(true);
+                            break;
+                        case EVENT_UNLEASHED_ANGER:
+                            if (soloBeam || me->HasUnitState(UNIT_STATE_CASTING))
+                                events.ScheduleEvent(EVENT_UNLEASHED_ANGER, 1500);
+                            else
+                            {
+                                DoCast(player, SPELL_UNLEASHED_ANGER);
+                                events.ScheduleEvent(EVENT_UNLEASHED_ANGER, 11000);
+                            }
+                            break;
+                        case EVENT_SOLO_SECOND_WAVE:
+                            SpawnSoloWave(*player);
+                            soloSecondWaveSpawned = true;
+                            break;
+                    }
+                }
+
+                if (Creature* beam = ObjectAccessor::GetCreature(*me, soloBeam))
+                {
+                    if (beam->IsAIEnabled && beam->AI()->GetData(TYPE_BLIND_HATRED) &&
+                        me->InSamePhase(player) && IsOnSoloBeam(me->GetPosition(), beam->GetPosition(), player->GetPosition()))
+                        me->Kill(player, true, sSpellMgr->GetSpellInfo(SPELL_BLIND_HATRED_DMG));
+                    return;
+                }
+
+                if (!me->GetVictim() && me->InSamePhase(player))
+                    AttackStart(player);
+                DoMeleeAttackIfReady();
+            }
+
+            void HandleSoloDamage(uint32& damage)
+            {
+                if (soloPhase != SoloPhase::FirstCombat && soloPhase != SoloPhase::SecondCombat)
+                {
+                    damage = 0;
+                    return;
+                }
+
+                if (soloPhase == SoloPhase::FirstCombat && ClampSoloThreshold(me->GetHealth(), me->CountPctFromMaxHealth(50), damage))
+                    soloPhase = SoloPhase::SecondPending;
+                else if (soloPhase == SoloPhase::SecondCombat && !soloSecondWaveSpawned)
+                {
+                    if (ClampSoloThreshold(me->GetHealth(), me->CountPctFromMaxHealth(25), damage) && !soloSecondWaveQueued)
+                    {
+                        soloSecondWaveQueued = true;
+                        events.ScheduleEvent(EVENT_SOLO_SECOND_WAVE, 1);
+                    }
+                }
+            }
+
                 void HandleSummonPurifyingOrbs(uint8 count = 1)
                 {
                     // Set the Look Within realms count and spawn the NPC's.
@@ -963,11 +1556,12 @@ struct npc_manifestation_of_corruption : public ScriptedAI
         {
             me->SetPhaseMask(summoner->GetPhaseMask(), true);
 
-            if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
-            {
-                amalgam->AI()->JustSummoned(me);
-                amalgam->CastSpell(me, SPELL_FOUL_LINK_ADDS, true);
-            }
+            if (!IsSoloNorushen(*me))
+                if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
+                {
+                    amalgam->AI()->JustSummoned(me);
+                    amalgam->CastSpell(me, SPELL_FOUL_LINK_ADDS, true);
+                }
 
             DoCast(me, SPELL_MANIFEST_SPAWN_VIS); // Emerge.
             DoCast(me, SPELL_FOUL_LINK_TRIGGER, true);
@@ -984,7 +1578,8 @@ struct npc_manifestation_of_corruption : public ScriptedAI
             {
                 if (Unit* target = ObjectAccessor::GetUnit(*me, targetGUID))
                 {
-                    me->PrepareChanneledCast(me->GetAngle(target), SPELL_TEAR_REALITY);
+                    me->PrepareChanneledCast(me->GetAngle(target));
+                    CastTrialAttack(*me, *me, SPELL_TEAR_REALITY, TRIGGERED_NONE);
 
                     scheduler
                         .Schedule(Milliseconds(3500), [this](TaskContext context)
@@ -1000,8 +1595,9 @@ struct npc_manifestation_of_corruption : public ScriptedAI
         {
             DoCast(me, SPELL_FOUL_LINK_TRIGGER, true);
 
-            if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
-                amalgam->CastSpell(me, SPELL_FOUL_LINK_ADDS, true);
+            if (!IsSoloNorushen(*me))
+                if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
+                    amalgam->CastSpell(me, SPELL_FOUL_LINK_ADDS, true);
 
             me->ClearUnitState(UNIT_STATE_CASTING);
             DoZoneInCombat(me, 200.0f);
@@ -1009,7 +1605,13 @@ struct npc_manifestation_of_corruption : public ScriptedAI
             scheduler
                 .Schedule(Seconds(3), Seconds(6), [this](TaskContext context)
             {
-                DoCast(me, SPELL_BURST_OF_ANGER, true);
+                if (IsSoloNorushen(*me))
+                {
+                    constexpr int32 damage = 24000;
+                    me->CastCustomSpell(me, SPELL_BURST_OF_ANGER, &damage, nullptr, nullptr, true);
+                }
+                else
+                    DoCast(me, SPELL_BURST_OF_ANGER, true);
                 context.Repeat(Seconds(9), Seconds(12));
             });
         }
@@ -1034,6 +1636,9 @@ struct npc_manifestation_of_corruption : public ScriptedAI
 
     void DamageTaken(Unit* attacker, uint32& damage) override
     {
+        if (IsSoloNorushen(*me))
+            return;
+
         if (me->GetEntry() != NPC_MANIFEST_OF_CORRUPTION_L)
             return;
 
@@ -1044,6 +1649,12 @@ struct npc_manifestation_of_corruption : public ScriptedAI
 
     void JustDied(Unit* killer) override
     {
+        if (me->GetEntry() == NPC_MANIFEST_OF_CORRUPTION_L && IsSoloNorushen(*me))
+        {
+            me->DespawnOrUnsummon(3000);
+            return;
+        }
+
         if (me->GetEntry() == NPC_MANIFEST_OF_CORRUPTION_L)
         {
             if (killer)
@@ -1090,11 +1701,12 @@ struct npc_essence_of_corruption : public ScriptedAI
         {
             me->SetPhaseMask(summoner->GetPhaseMask(), true);
 
-            if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
-            {
-                amalgam->AI()->JustSummoned(me);
-                amalgam->CastSpell(me, SPELL_FOUL_LINK_ADDS, true);
-            }
+            if (!IsSoloNorushen(*me))
+                if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
+                {
+                    amalgam->AI()->JustSummoned(me);
+                    amalgam->CastSpell(me, SPELL_FOUL_LINK_ADDS, true);
+                }
 
             DoCast(me, SPELL_ESSENCE_OF_CORRUPTION); // Emerge + Bulwark aura.
             DoCast(me, SPELL_FOUL_LINK_TRIGGER, true);
@@ -1113,8 +1725,9 @@ struct npc_essence_of_corruption : public ScriptedAI
         {
             DoCast(me, SPELL_FOUL_LINK_TRIGGER, true);
 
-            if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
-                amalgam->CastSpell(me, SPELL_FOUL_LINK_ADDS, true);
+            if (!IsSoloNorushen(*me))
+                if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
+                    amalgam->CastSpell(me, SPELL_FOUL_LINK_ADDS, true);
 
             // Expel Corruption to Summoner
             scheduler
@@ -1149,6 +1762,9 @@ struct npc_essence_of_corruption : public ScriptedAI
 
     void DamageTaken(Unit* attacker, uint32& damage) override
     {
+        if (IsSoloNorushen(*me))
+            return;
+
         if (me->GetEntry() != NPC_ESSENCE_OF_CORRUPTION_L)
             return;
 
@@ -1159,6 +1775,12 @@ struct npc_essence_of_corruption : public ScriptedAI
 
     void JustDied(Unit* killer) override
     {
+        if (me->GetEntry() == NPC_ESSENCE_OF_CORRUPTION_L && IsSoloNorushen(*me))
+        {
+            me->DespawnOrUnsummon(3000);
+            return;
+        }
+
         if (me->GetEntry() == NPC_ESSENCE_OF_CORRUPTION_L)
         {
             if (killer)
@@ -1203,6 +1825,24 @@ struct npc_greater_corruption : public ScriptedAI
         return targetGUID;
     }
 
+    uint32 GetData(uint32 type) const override
+    {
+        if (type != DATA_SOLO_HEAL_READY && type != DATA_SOLO_HEAL_FAILED)
+            return 0;
+
+        uint8 alive = 0;
+        uint8 healthy = 0;
+        for (ObjectGuid const& guid : summons)
+            if (Creature* helper = ObjectAccessor::GetCreature(*me, guid))
+                if (helper->IsAlive())
+                {
+                    ++alive;
+                    if (helper->GetHealthPct() >= SoloHealerHealthPct)
+                        ++healthy;
+                }
+        return type == DATA_SOLO_HEAL_READY ? healthy == 3 : alive != 3;
+    }
+
     void IsSummonedBy(Unit* summoner) override
     {
         targetGUID = summoner->GetGUID();
@@ -1214,12 +1854,16 @@ struct npc_greater_corruption : public ScriptedAI
         if (Creature* sunGC = me->SummonCreature(NPC_SUN_TENDERHEART_GC, 781.99f, 953.02f, 356.33f, 1.79f, TEMPSUMMON_MANUAL_DESPAWN))
         {
             sunGC->SetPhaseMask(me->GetPhaseMask(), true);
+            if (IsSoloNorushen(*me))
+                SetSoloCreatureStats(*sunGC, 400000, 7000.0f, 9000.0f);
             sunGC->SetHealth(sunGC->GetMaxHealth() * 0.5);
             sunGC->AI()->AttackStart(me);
         }
         if (Creature* rookGC = me->SummonCreature(NPC_ROOK_STONETOE_GC, me->GetPositionX() - 3.0f, me->GetPositionY() + 3.0f, me->GetPositionZ(), 0.0f, TEMPSUMMON_MANUAL_DESPAWN))
         {
             rookGC->SetPhaseMask(me->GetPhaseMask(), true);
+            if (IsSoloNorushen(*me))
+                SetSoloCreatureStats(*rookGC, 400000, 7000.0f, 9000.0f);
             rookGC->SetHealth(rookGC->GetMaxHealth() * 0.5);
             rookGC->AI()->AttackStart(me);
             SetGazeOn(rookGC);
@@ -1227,6 +1871,8 @@ struct npc_greater_corruption : public ScriptedAI
         if (Creature* levenGC = me->SummonCreature(NPC_LEVEN_DAWNBLADE_GC, me->GetPositionX() - 3.0f, me->GetPositionY() - 3.0f, me->GetPositionZ(), 0.0f, TEMPSUMMON_MANUAL_DESPAWN))
         {
             levenGC->SetPhaseMask(me->GetPhaseMask(), true);
+            if (IsSoloNorushen(*me))
+                SetSoloCreatureStats(*levenGC, 400000, 7000.0f, 9000.0f);
             levenGC->SetHealth(levenGC->GetMaxHealth() * 0.5);
             levenGC->AI()->AttackStart(me);
         }
@@ -1265,7 +1911,7 @@ struct npc_greater_corruption : public ScriptedAI
 
     void DoAction(int32 actionId) override
     {
-        if (actionId == ACTION_HEAL_CHALLENGE_FAIL && !hasFail)
+        if (actionId == ACTION_HEAL_CHALLENGE_FAIL && !hasFail && !IsSoloNorushen(*me))
         {
             hasFail = true;
 
@@ -1295,6 +1941,9 @@ struct npc_greater_corruption : public ScriptedAI
 
     void DamageTaken(Unit* attacker, uint32& damage) override
     {
+        if (IsSoloNorushen(*me))
+            return;
+
         if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
             if (damage < amalgam->GetHealth())
                 amalgam->ModifyHealth(-int32(damage));
@@ -1302,6 +1951,9 @@ struct npc_greater_corruption : public ScriptedAI
 
     void JustDied(Unit* killer) override
     {
+        if (IsSoloNorushen(*me))
+            return;
+
         me->RemoveAllAreasTrigger();
 
         if (killer)
@@ -1333,11 +1985,23 @@ struct npc_greater_corruption : public ScriptedAI
             switch (eventId)
             {
                 case EVENT_DISHEARTENING_LAUGH:
-                    DoCast(me, SPELL_DISHEARTENING_LAUGH);
+                    if (IsSoloNorushen(*me))
+                    {
+                        constexpr int32 damage = 21000;
+                        me->CastCustomSpell(me, SPELL_DISHEARTENING_LAUGH, &damage, nullptr, nullptr, false);
+                    }
+                    else
+                        DoCast(me, SPELL_DISHEARTENING_LAUGH);
                     events.ScheduleEvent(EVENT_DISHEARTENING_LAUGH, urand(12000, 14000));
                     break;         
                 case EVENT_LINGERING_CORRUPTION:
-                    DoCast(me, SPELL_LINGERING_CORRUPTION);
+                    if (IsSoloNorushen(*me))
+                    {
+                        constexpr int32 damage = 85000;
+                        me->CastCustomSpell(me, SPELL_LINGERING_CORRUPTION, &damage, nullptr, nullptr, false);
+                    }
+                    else
+                        DoCast(me, SPELL_LINGERING_CORRUPTION);
                     events.ScheduleEvent(EVENT_LINGERING_CORRUPTION, urand(16500, 18500));
                     break;           
                 case EVENT_BOTTOMLESS_PIT:
@@ -1413,6 +2077,9 @@ struct npc_titanic_corruption : public ScriptedAI
 
     void DamageTaken(Unit* attacker, uint32& damage) override
     {
+        if (IsSoloNorushen(*me))
+            return;
+
         if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
             if (damage < amalgam->GetHealth())
                 amalgam->ModifyHealth(-int32(damage));
@@ -1420,6 +2087,9 @@ struct npc_titanic_corruption : public ScriptedAI
 
     void JustDied(Unit* killer) override
     {
+        if (IsSoloNorushen(*me))
+            return;
+
         if (killer)
             killer->CastSpell(killer, SPELL_CLEANSE_TRIAL, true);
 
@@ -1451,17 +2121,39 @@ struct npc_titanic_corruption : public ScriptedAI
             {
                 case EVENT_HURL_CORRUPTION:
                     if (Unit* target = me->GetVictim())
-                        DoCast(target, SPELL_HURL_CORRUPTION);
+                    {
+                        if (IsSoloNorushen(*me))
+                        {
+                            int32 const damage = target->CountPctFromMaxHealth(65);
+                            me->CastCustomSpell(target, SPELL_HURL_CORRUPTION, &damage, nullptr, nullptr, false);
+                        }
+                        else
+                            DoCast(target, SPELL_HURL_CORRUPTION);
+                    }
 
                     events.ScheduleEvent(EVENT_HURL_CORRUPTION, urand(20000, 23000));
                     break;
                 case EVENT_BURST_OF_CORRUPTION:
-                    DoCast(me, SPELL_BURST_OF_CORRUPTION);
+                    if (IsSoloNorushen(*me) && me->GetVictim())
+                    {
+                        int32 const damage = me->GetVictim()->CountPctFromMaxHealth(17);
+                        me->CastCustomSpell(me, SPELL_BURST_OF_CORRUPTION, &damage, nullptr, nullptr, false);
+                    }
+                    else
+                        DoCast(me, SPELL_BURST_OF_CORRUPTION);
                     events.ScheduleEvent(EVENT_BURST_OF_CORRUPTION, urand(20000, 23000));
                     break;
                 case EVENT_PIERCING_CORRUPTION:
                     if (Unit* target = me->GetVictim())
-                        DoCast(target, SPELL_PIERCING_CORRUPTION);
+                    {
+                        if (IsSoloNorushen(*me))
+                        {
+                            int32 const damage = target->CountPctFromMaxHealth(22);
+                            me->CastCustomSpell(target, SPELL_PIERCING_CORRUPTION, &damage, nullptr, nullptr, false);
+                        }
+                        else
+                            DoCast(target, SPELL_PIERCING_CORRUPTION);
+                    }
 
                     events.ScheduleEvent(EVENT_PIERCING_CORRUPTION, urand(17000, 20000));
                     break;
@@ -1506,14 +2198,16 @@ struct npc_blind_hatred : public ScriptedAI
         DoCast(me, SPELL_BLIND_HATRED_NPC_VIS, true);
         clockWise = urand(0, 1);
 
-        me->DespawnOrUnsummon(33200);
+        bool const solo = IsSoloNorushen(*me);
+        if (!solo)
+            me->DespawnOrUnsummon(33200);
         hasMoving = 0;
 
         me->SetSpeed(MOVE_RUN, 0.72f);
         me->SetSpeed(MOVE_WALK, 0.72f);
 
         scheduler
-            .Schedule(Seconds(3), [this](TaskContext context)
+            .Schedule(Milliseconds(solo ? SoloBeamWarning : 3000), [this, solo](TaskContext context)
         {
             hasMoving = 1;
 
@@ -1532,6 +2226,8 @@ struct npc_blind_hatred : public ScriptedAI
 
                 init.SetUncompressed();
                 init.SetCyclic();
+                if (solo)
+                    init.SetVelocity(7.5f);
                 init.Launch();
             }
         });
@@ -1558,13 +2254,59 @@ struct npc_residual_corruption : public ScriptedAI
 
     void IsSummonedBy(Unit* /*summoner*/) override
     {
-        if (Creature* amalgam = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_AMALGAM_OF_CORRUPTION) : ObjectGuid::Empty))
-            amalgam->AI()->JustSummoned(me);
+        if (CreatureAI* ai = GetAmalgamAI(*me))
+            ai->JustSummoned(me);
 
-        DoCast(me, SPELL_RESIDUAL_CORRUPTION_A);
+        solo = IsSoloNorushen(*me);
+        if (!solo)
+        {
+            DoCast(me, SPELL_RESIDUAL_CORRUPTION_A);
+            return;
+        }
+
+        me->SetReactState(REACT_PASSIVE);
+        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+        DoCast(me, SPELL_RESIDUAL_CORRUPTION_A, true);
+        if (AuraEffect* periodic = me->GetAuraEffect(SPELL_RESIDUAL_CORRUPTION_A, EFFECT_2))
+            periodic->SetPeriodic(false);
+        me->TextEmote("Residual Corruption is pooling. Touch it to absorb it.", nullptr, true);
     }
 
-    void UpdateAI(uint32 /*diff*/) override { }
+    uint32 GetData(uint32 type) const override
+    {
+        return type == DATA_SOLO_RESIDUAL_READY && solo && !consumed && age >= SoloResidualGrace;
+    }
+
+    void DoAction(int32 action) override
+    {
+        if (action == DATA_SOLO_RESIDUAL_CONSUMED && solo && !consumed)
+        {
+            consumed = true;
+            me->DespawnOrUnsummon(1);
+        }
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (!solo || consumed)
+            return;
+
+        age += diff;
+        if (pulseTimer > diff)
+        {
+            pulseTimer -= diff;
+            return;
+        }
+
+        pulseTimer = 3000;
+        me->CastCustomSpell(me, SPELL_RESIDUAL_CORRUPTION_D, &SoloResidualDamage, nullptr, nullptr, true);
+    }
+
+private:
+    bool solo = false;
+    bool consumed = false;
+    uint32 age = 0;
+    uint32 pulseTimer = 3000;
 };
 
 // Quarantine Measures 72669.
@@ -1624,6 +2366,22 @@ struct npc_purifying_light_orb : public ScriptedAI
 
     void OnSpellClick(Unit* clicker, bool& /*result*/) override
     {
+        if (CreatureAI* ai = GetAmalgamAI(*me))
+            if (ai->GetData(DATA_SOLO_NORUSHEN))
+            {
+                if (!hasClick && clicker->ToPlayer() && !ai->GetData(DATA_SOLO_TRIAL))
+                {
+                    ai->SetGUID(clicker->GetGUID(), DATA_SOLO_ENTER_TRIAL);
+                    if (ai->GetData(DATA_SOLO_TRIAL))
+                    {
+                        hasClick = true;
+                        me->RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK);
+                        me->DespawnOrUnsummon(500);
+                    }
+                }
+                return;
+            }
+
         // Prevent Multy Clicking
         if (hasClick)
             return;
@@ -1777,7 +2535,7 @@ class spell_amalgam_corruption_bar : public AuraScript
     {
         Unit* target = GetTarget();
 
-        if (!target || !GetAura())
+        if (!target || !GetAura() || IsSoloNorushen(*target))
             return;
 
         // Handle Tooltip display.
@@ -1831,8 +2589,13 @@ class spell_amalgam_unleashed_anger : public SpellScript
         {
             if (Unit* target = GetHitUnit())
             {
-                caster->CastSpell(target, SPELL_UNLEASHED_ANGER_DAMAGE, true);
-                caster->CastSpell(target, SPELL_SELF_DOUBT, true);
+                if (IsSoloNorushen(*caster))
+                    caster->CastCustomSpell(target, SPELL_UNLEASHED_ANGER_DAMAGE, &SoloAngerDamage, nullptr, nullptr, true);
+                else
+                {
+                    caster->CastSpell(target, SPELL_UNLEASHED_ANGER_DAMAGE, true);
+                    caster->CastSpell(target, SPELL_SELF_DOUBT, true);
+                }
             }
         }
     }
@@ -1851,7 +2614,8 @@ class spell_amalgam_icy_fear : public SpellScript
     void CalculateDamage(SpellEffIndex /*effIndex*/)
     {
         float mod = (100.0f - GetCaster()->GetHealthPct()) / 100.0f;
-        int32 recalculatedDamage = GetHitDamage() + (int32)(GetHitDamage() * mod); // Increases by 1% for each 1% boss HP lost.
+        int32 const baseDamage = IsSoloNorushen(*GetCaster()) ? SoloIcyFearDamage : GetHitDamage();
+        int32 recalculatedDamage = baseDamage + int32(baseDamage * mod); // Increases by 1% for each 1% boss HP lost.
         SetHitDamage(recalculatedDamage);
     }
 
@@ -1874,6 +2638,10 @@ class spell_test_realm_amalgam : public AuraScript
 
     void OnRemove(AuraEffect const* aurEff, AuraEffectHandleModes mode)
     {
+        if (Unit* owner = GetOwner()->ToUnit())
+            if (IsSoloNorushen(*owner))
+                return;
+
         if (Player* owner = GetOwner()->ToPlayer())
         {
             // Full clear of phase
@@ -1931,6 +2699,10 @@ class spell_test_realm_amalgam : public AuraScript
 
     void OnTick(AuraEffect const* aurEff)
     {
+        if (Unit* owner = GetOwner()->ToUnit())
+            if (IsSoloNorushen(*owner))
+                return;
+
         if (Player* owner = GetOwner()->ToPlayer())
         {
             // Not in phase yet
@@ -1965,6 +2737,10 @@ class spell_test_realm_amalgam : public AuraScript
 
     void OnApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes mode)
     {
+        if (Unit* owner = GetOwner()->ToUnit())
+            if (IsSoloNorushen(*owner))
+                return;
+
         if (Player* owner = GetOwner()->ToPlayer())
             SpawnLookWithinMobs(owner);
     }
@@ -2034,7 +2810,7 @@ class spell_blind_hatred_periodic : public AuraScript
     void OnTrigger(AuraEffect const* /*aurEff*/)
     {
         if (Unit* owner = GetOwner()->ToUnit())
-            if (owner->GetEntry() == NPC_AMALGAM_OF_CORRUPTION)
+            if (owner->GetEntry() == NPC_AMALGAM_OF_CORRUPTION && !IsSoloNorushen(*owner))
                 owner->CastSpell(owner, SPELL_BLIND_HATRED_DMG, true);
     }
 
@@ -2291,8 +3067,16 @@ class spell_titanic_titanic_smash : public SpellScript
             targets.remove_if(TrialPhasePredicate(caster));
     }
 
+    void HandleSoloDamage(SpellEffIndex /*effectIndex*/)
+    {
+        if (Unit* target = GetHitUnit())
+            if (IsSoloNorushen(*GetCaster()))
+                SetHitDamage(target->CountPctFromMaxHealth(48));
+    }
+
     void Register() override
     {
+        OnEffectHitTarget += SpellEffectFn(spell_titanic_titanic_smash::HandleSoloDamage, EFFECT_1, SPELL_EFFECT_SCHOOL_DAMAGE);
         OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_titanic_titanic_smash::FilterTargets, EFFECT_1, TARGET_UNIT_CONE_ENEMY_24);
     }
 };
@@ -2443,22 +3227,50 @@ class sat_expel_corruption_realm : public IAreaTriggerOnce
     {
         if (Player* itr = target->ToPlayer())
             if (Unit* caster = GetCaster())
-                caster->CastSpell(itr, SPELL_EXPELLED_CORRUPTION_EFF, true);
+                CastTrialAttack(*caster, *itr, SPELL_EXPELLED_CORRUPTION_EFF, TRIGGERED_FULL_MASK);
     }
 };
 
 // 1107. Summoned by 145074 - Residual Corruption
 class sat_residual_corruption : public IAreaTriggerOnce
 {
+    void OnInit() override
+    {
+        if (Unit* caster = GetCaster())
+            if (IsSoloNorushen(*caster))
+                SetRange(2.5f);
+    }
+
     bool CheckTriggering(WorldObject* object) override
     {
-        return object && object->ToPlayer() && object->ToPlayer()->GetPower(POWER_ALTERNATE_POWER) <= 75;
+        Player* player = object ? object->ToPlayer() : nullptr;
+        if (!player || player->GetPower(POWER_ALTERNATE_POWER) > CORRUPTION_LEVEL_HIGH)
+            return false;
+
+        if (Creature* caster = GetCaster() ? GetCaster()->ToCreature() : nullptr)
+            if (IsSoloNorushen(*caster))
+                return player->IsAlive() && !player->IsGameMaster() && caster->InSamePhase(player) &&
+                    caster->IsAIEnabled && caster->AI()->GetData(DATA_SOLO_RESIDUAL_READY);
+
+        return true;
     }
 
     void OnTrigger(WorldObject* target) override
     {
-        if (Player* itr = target->ToPlayer())
-            itr->SetPower(POWER_ALTERNATE_POWER, itr->GetPower(POWER_ALTERNATE_POWER) + 25);
+        Player* player = target->ToPlayer();
+        if (!player)
+            return;
+
+        if (Creature* caster = GetCaster() ? GetCaster()->ToCreature() : nullptr)
+            if (CreatureAI* ai = GetAmalgamAI(*caster))
+                if (ai->GetData(DATA_SOLO_NORUSHEN))
+                {
+                    ai->SetGUID(player->GetGUID(), DATA_SOLO_SOAK_RESIDUAL);
+                    caster->AI()->DoAction(DATA_SOLO_RESIDUAL_CONSUMED);
+                    return;
+                }
+
+        player->SetPower(POWER_ALTERNATE_POWER, player->GetPower(POWER_ALTERNATE_POWER) + CORRUPTION_LEVEL_LOW);
     }
 };
 

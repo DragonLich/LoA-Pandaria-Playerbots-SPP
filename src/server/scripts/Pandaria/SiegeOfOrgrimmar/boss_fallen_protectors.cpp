@@ -36,6 +36,13 @@
 #include "Map.h"
 #include "VehicleDefines.h"
 #include "SpellInfo.h"
+#include "SpellMgr.h"
+#include "AreaTrigger.h"
+#include "Timer.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
 
 #include "siege_of_orgrimmar.h"
 
@@ -77,15 +84,20 @@ enum Spells
     SPELL_PROTECTORS_VISUAL        = 144942, // Not used - Black & White Dummy.
     SPELL_BERSERK                  = 144369,
 
+    SPELL_ROOK_REACH              = 190101,
+    SPELL_HE_REACH                = 190102,
+    SPELL_SUN_REACH               = 190103,
+
     //============================================================================================================================================================================//
 
     // Rook Stonetoe
     SPELL_VENGEFUL_STRIKES         = 144396, // Stun, Damage, trigger 144397 each 0.5s.
+    SPELL_VENGEFUL_STRIKES_DAMAGE  = 144397,
     SPELL_VENGEFUL_STRIKES_VISUAL  = 145584,
 
     SPELL_CORRUPTED_BREW           = 143019, // Dummy on efect 0 to cast SPELL_CORRUPTED_BREW_MISSILE (1, 3, 2, 6 targets).
     SPELL_CORRUPTED_BREW_MISSILE   = 143021, // Triggers SPELL_CORRUPTED_BREW_DAMAGE.
-    SPELL_CORRUPTED_BREW_DAMAGE    = 143023, // Damage and movement speed reduce in 5 yards.
+    SPELL_CORRUPTED_BREW_DAMAGE    = 143023, // Impact damage in 5 yards.
     SPELL_CORRUPTED_BREW_OVERPOWER = 145605,
     SPELL_CORRUPTED_BREW_X1        = 145608, // depend of stack amount
     SPELL_CORRUPTED_BREW_X2        = 145609,
@@ -112,7 +124,7 @@ enum Spells
     SPELL_HE_GARROTE               = 143198, // Damage every 2 seconds.
 
     SPELL_HE_GOUGE                 = 143330, // Dummy of Effect 0. Checks for SPELL_HE_GOUGE_DMG_STUN / SPELL_HE_GOUGE_KB.
-    SPELL_HE_GOUGE_DMG_STUN        = 143301, // Damage and 6 seconds stun.
+    SPELL_HE_GOUGE_DMG_STUN        = 143301, // Damage and a short stun.
     SPELL_HE_GOUGE_KB              = 143331, // Knockback.
 
     SPELL_INSTANT_POISON           = 143210, // Applies Proc aura on melee atack for Instant Poison damage (Effect 1) and Script Effect for removal for SPELL_NOXIOUS_POISON on Effect 2.
@@ -125,7 +137,7 @@ enum Spells
     SPELL_NOXIOUS_POISON_AURA      = 143239, // Player periodic damage trigger aura (From Areatrigger).
 
     SPELL_MARK_OF_ANGUISH          = 143822, // Dummy on Effect 0 for SPELL_MARK_OF_ANGUISH_MAIN aura apply on random target.
-    SPELL_MARK_OF_ANGUISH_MAIN     = 143840, // Mechanic abilities, Periodic Dummy on Effect 1 for SPELL_MARK_OF_ANGUISH_DAMAGE, Root apply.
+    SPELL_MARK_OF_ANGUISH_MAIN     = 143840, // Periodic damage and fixate.
     SPELL_MARK_OF_ANGUISH_DAMAGE   = 144365, // Damage.
     SPELL_MARK_OF_ANGUISH_TRANSFER = 143842, // Mechanic Abilities button, Dummy on Effect 0 for SPELL_MARK_OF_ANGUISH_MAIN aura apply on selected friendly target.
     SPELL_MARK_OF_ANGUISH_VISUAL   = 143812, // Kneel boss visual, "Meditating" tooltip.
@@ -144,8 +156,7 @@ enum Spells
     SPELL_SHADOW_WORD_BANE_SELECT  = 143438,
 
     SPELL_CALAMITY                 = 143491, // Cast time and Dummy on Effect 0 for SPELL_CALAMITY_DAMAGE.
-    SPELL_CALAMITY_DAMAGE          = 143493, // Damage health % (Effect 0) and Dummy (Effect 1) for 10% Heroic increase.
-    SPELL_CALAMITY_OVERPOWER       = 143544,
+    SPELL_CALAMITY_DAMAGE          = 143493, // Fixed percent of maximum health.
 
     SPELL_DARK_MEDITATION          = 143546, // Creates Areatrigger 1032 (Dark Meditation) Effect 0, Periodic Dummy (Effect 1) for SPELL_DARK_MEDITATION_DAMAGE trigger every 0.5 seconds.
     SPELL_DARK_MEDITATION_DAMAGE   = 143559, // Damage.
@@ -162,7 +173,7 @@ enum Spells
     SPELL_DEFILED_GROUND_AURA      = 143959, // Triggers Periodic Damage (Player aura).
 
     // Embodied Sorrow
-    SPELL_INFERNO_STRIKE           = 143962, // Dummy for damage increase on Effect 0, Damage on effect 1. Damage split between targets in 8 yards.
+    SPELL_INFERNO_STRIKE           = 143962, // Damage in an 8-yard circle around the ground marker.
 
     // Embodied Gloom 
     SPELL_CORRUPTION_SHOCK         = 143958, // Dummy on Effect 0 for SPELL_CORRUPTION_SHOCK_MISSILE (2, 5, 4, 10 targets).
@@ -177,18 +188,11 @@ enum Spells
     SPELL_SHARED_TORMENT           = 145655, // All three NPC's share health.
 
     // Embodied Anguish
-    SPELL_SHADOW_WEAKNESS_AURA     = 144079, // Proc aura for SPELL_SHADOW_WEAKNESS.
     SPELL_SHADOW_WEAKNESS          = 144176,
     SPELL_SHADOW_WEAKNESS_TRANSFER = 144081, // Dummy on Effect 0 to apply a stack of SPELL_SHADOW_WEAKNESS on all players when using SPELL_MARK_OF_ANGUISH_TRANSFER.
 
     // Manifest Emotions � Embodied Despair and Embodied Desperation focus their negative emotions, creating Sha manifestations which attack players. 
     // Any damage taken by these manifested emotions will also be suffered by the creature that spawned them.
-
-    // Embodied Despair
-    SPELL_MANIFEST_DESPAIR         = 143746, // Summons NPC_DESPAIR_SPAWN.
-
-    // Embodied Desperation
-    SPELL_MANIFEST_DESPERATION     = 144504,  // Summons NPC_DESPERATION_SPAWN.
 
     // Achievement
     SPELL_GO_LONG                  = 145538,
@@ -196,28 +200,13 @@ enum Spells
 
 enum Events
 {
-    // Rook Stonetoe
-    EVENT_ROOK_VENGEFUL_STRIKES    = 1,      //  7 seconds after combat start. Every 21 seconds.
-    EVENT_ROOK_CORRUPTED_BREW,               // 18 seconds after combat start. Every 17-25 seconds.
-    EVENT_ROOK_CLASH,                        // 45 seconds after combat start. Every 46 seconds.
-    EVENT_ROOK_CORRUPTION_KICK,              // After Clash.
-    EVENT_ROOK_DESPERATE_MEASURES,
-
-    // He Softfoot
-    EVENT_HE_GARROTE,                        // 15 seconds after combat start. Every 30-46 (Heroic 20-26) seconds.
-    EVENT_HE_GOUGE,                          // 23 seconds after combat start. Every 30-41 seconds.
-    EVENT_HE_POISON_DAGGERS,
+    EVENT_ROOK_DESPERATE_MEASURES = 1,
     EVENT_HE_DESPERATE_MEASURES,
-
-    // Sun Tenderheart
-    EVENT_SUN_SHA_SHEAR,
-    EVENT_SUN_SHADOW_WORD_BANE,              // 15 seconds after combat start. Every 17-25 (Heroic 13-20) seconds.
-    EVENT_SUN_CALAMITY,                      // 31 seconds after combat start. Every 40-50 seconds.
     EVENT_SUN_DESPERATE_MEASURES,
-    EVENT_SUN_MEDITATION_SPIKE,              // HEROIC only!
+    EVENT_ROOK_CLOSE_STRIKES,
+    EVENT_HE_CLOSE_GOUGE,
+    EVENT_SUN_CLOSE_SHOCK,
 
-    // General
-    EVENT_CHECK_BOND_OF_THE_GOLDEN_LOTUS,
     EVENT_BERSERK,                           // 900 seconds Normal. 600 seconds Heroic.
 
     // Embodied Misery
@@ -228,19 +217,11 @@ enum Events
 
     // Embodied Gloom 
     EVENT_CORRUPTION_SHOCK_CHAIN,            // Shock -> Chain HEROIC!
-
-    // Embodied Despair
-    EVENT_MANIFEST_DESPAIR,
-
-    // Embodied Desperation
-    EVENT_MANIFEST_DESPERATION
 };
 
 enum Actions
 {
-    ACTION_EVENT_COMPLETE = 1,
-    ACTION_NEW_MARK,
-    ACTION_REMOVE_CLASH,
+    ACTION_REMOVE_CLASH = 3,
 };
 
 const std::vector<uint32> protectorsList =
@@ -250,12 +231,358 @@ const std::vector<uint32> protectorsList =
     NPC_SUN_TENDERHEART,
 };
 
-const std::map<uint32, Position> invRookDespairType =
+namespace
 {
-    { NPC_EMBODIED_SORROW, { 1229.10f, 1034.04f, 418.06f, 3.26f } },
-    { NPC_EMBODIED_MISERY, { 1197.40f, 1014.59f, 418.06f, 0.17f } },
-    { NPC_EMBODIED_GLOOM,  { 1191.78f, 1046.75f, 417.99f, 0.17f } },
-};
+    constexpr uint32 DATA_PROTECTOR_MEASURES = 100001;
+    constexpr uint32 POINT_MEDITATION_SPAWN = 100002;
+    constexpr int32 MeditationSpawnsPerSpirit = 3;
+    constexpr uint8 FirstMeasuresHealthPct = 66;
+    constexpr uint8 SecondMeasuresHealthPct = 33;
+    constexpr uint32 ProtectorMeasuresRetryMs = 250;
+    constexpr int32 GougeDurationMs = 2000;
+    constexpr Milliseconds InfernoWarningDelay(1500);
+    constexpr Milliseconds AnguishWarning = 2s;
+    constexpr Milliseconds AnguishChase = 20s;
+    constexpr Milliseconds AnguishLifetime = AnguishWarning + AnguishChase;
+    constexpr float AnguishRunSpeed = 0.85f;
+    constexpr float AnguishTargetRange = 100.0f;
+
+    enum class MeasuresState : uint8
+    {
+        FirstReady,
+        FirstPending,
+        FirstActive,
+        SecondReady,
+        SecondPending,
+        SecondActive,
+        Finished
+    };
+
+    bool IsMeasuresPending(MeasuresState state)
+    {
+        return state == MeasuresState::FirstPending || state == MeasuresState::SecondPending;
+    }
+
+    bool IsMeasuresActive(MeasuresState state)
+    {
+        return state == MeasuresState::FirstActive || state == MeasuresState::SecondActive;
+    }
+
+    void CompleteProtectorMeasures(MeasuresState& state)
+    {
+        state = state == MeasuresState::FirstActive ? MeasuresState::SecondReady : MeasuresState::Finished;
+    }
+
+    Creature* GetProtector(Creature& source, uint32 entry)
+    {
+        InstanceScript* instance = source.GetInstanceScript();
+        return instance ? ObjectAccessor::GetCreature(source, instance->GetGuidData(entry)) : nullptr;
+    }
+
+    bool HasProtectorMeasures(Creature& source, bool includePending = false)
+    {
+        for (uint32 entry : protectorsList)
+            if (Creature* protector = GetProtector(source, entry))
+                if (protector->IsAlive() && protector->IsAIEnabled)
+                {
+                    MeasuresState const state = MeasuresState(protector->AI()->GetData(DATA_PROTECTOR_MEASURES));
+                    if (IsMeasuresActive(state) || (includePending && IsMeasuresPending(state)))
+                        return true;
+                }
+
+        return false;
+    }
+
+    bool StartProtectorMeasures(Creature& source, EventMap& events, uint32 event, MeasuresState& state)
+    {
+        if (!IsMeasuresPending(state))
+            return false;
+
+        if (HasProtectorMeasures(source))
+        {
+            events.ScheduleEvent(event, ProtectorMeasuresRetryMs);
+            return false;
+        }
+
+        state = state == MeasuresState::FirstPending ? MeasuresState::FirstActive : MeasuresState::SecondActive;
+        return true;
+    }
+
+    bool HandleProtectorDamage(Creature& protector, uint32& damage, EventMap& events, uint32 event,
+        MeasuresState& state, bool& defeated)
+    {
+        if (defeated || IsMeasuresPending(state) || IsMeasuresActive(state))
+        {
+            damage = 0;
+            return false;
+        }
+
+        if (state == MeasuresState::FirstReady || state == MeasuresState::SecondReady)
+        {
+            uint8 const pct = state == MeasuresState::FirstReady ? FirstMeasuresHealthPct : SecondMeasuresHealthPct;
+            uint32 const threshold = std::max<uint32>(1, protector.CountPctFromMaxHealth(pct));
+            uint32 const health = protector.GetHealth();
+            uint32 const damageToThreshold = health > threshold ? health - threshold : 0;
+            if (damage && damage >= damageToThreshold)
+            {
+                damage = damageToThreshold;
+                state = state == MeasuresState::FirstReady ? MeasuresState::FirstPending : MeasuresState::SecondPending;
+                events.ScheduleEvent(event, 1);
+            }
+
+            return false;
+        }
+
+        if (damage < protector.GetHealth())
+            return false;
+
+        damage = 0;
+        defeated = true;
+        protector.SetHealth(1);
+        protector.InterruptNonMeleeSpells(true);
+        protector.AttackStop();
+        protector.SetReactState(REACT_PASSIVE);
+        protector.StopMoving();
+        protector.GetMotionMaster()->MoveIdle();
+        protector.SetStandState(UNIT_STAND_STATE_KNEEL);
+        protector.SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
+        events.Reset();
+        return true;
+    }
+
+    constexpr float FormationRadius = 25.0f;
+    constexpr Milliseconds FormationWarning(1500);
+    constexpr uint32 FormationAttackInterval = 6500;
+    constexpr int32 PoisonLineDamage = 175000;
+    constexpr float PoisonLineLength = 56.0f;
+    constexpr float PoisonLineHalfWidth = 3.0f;
+    constexpr float CalamityInitialRadius = 3.0f;
+    constexpr float CalamityMaxRadius = 60.0f;
+    constexpr float CalamitySpeed = 14.0f;
+    constexpr float CalamityGapHalfAngle = float(M_PI / 6.0);
+    constexpr float RoomFloorTolerance = 3.5f;
+
+    bool GetArenaGround(Unit const& source, float x, float y, Position& ground)
+    {
+        float const floor = fallenProtectorsCenterPos.GetPositionZ();
+        float const z = source.GetMap()->GetHeight(source.GetPhaseMask(), x, y, floor + RoomFloorTolerance);
+        if (!std::isfinite(z) || std::abs(z - floor) > RoomFloorTolerance)
+            return false;
+
+        ground.Relocate(x, y, z, 0.0f);
+        return true;
+    }
+
+    bool ProjectToArenaGround(Unit const& source, Position const& from, float angle, float radius, Position& ground)
+    {
+        return GetArenaGround(source, from.GetPositionX() + radius * std::cos(angle),
+            from.GetPositionY() + radius * std::sin(angle), ground);
+    }
+
+    void RelocateProtector(Creature& protector, Position const& position)
+    {
+        protector.StopMoving();
+        protector.GetMotionMaster()->MoveIdle();
+        protector.NearTeleportTo(position.GetPositionX(), position.GetPositionY(), position.GetPositionZ(), position.GetOrientation());
+    }
+
+    void PlaceProtectorAtStation(Creature& protector)
+    {
+        // Choose the same orientation and radius for all three positions.
+        std::array<Position, 3> stations;
+        for (float radius : { FormationRadius, 22.0f, 19.0f })
+        {
+            for (uint8 rotation = 0; rotation < 8; ++rotation)
+            {
+                bool fits = true;
+                for (uint8 i = 0; i < stations.size(); ++i)
+                {
+                    float const angle = float(M_PI / 12.0) * rotation + float(2.0 * M_PI / 3.0) * i;
+                    Position& station = stations[i];
+                    if (!ProjectToArenaGround(protector, fallenProtectorsCenterPos, angle, radius, station) ||
+                        !protector.GetMap()->isInLineOfSight(fallenProtectorsCenterPos.GetPositionX(),
+                            fallenProtectorsCenterPos.GetPositionY(), fallenProtectorsCenterPos.GetPositionZ() + 2.0f,
+                            station.GetPositionX(), station.GetPositionY(), station.GetPositionZ() + 2.0f,
+                            protector.GetPhaseMask(), VMAP::ModelIgnoreFlags::Nothing))
+                    {
+                        fits = false;
+                        break;
+                    }
+                    station.SetOrientation(station.GetAngle(&fallenProtectorsCenterPos));
+                }
+
+                if (!fits)
+                    continue;
+
+                for (uint8 i = 0; i < stations.size(); ++i)
+                    if (protector.GetEntry() == protectorsList[i])
+                    {
+                        RelocateProtector(protector, stations[i]);
+                        return;
+                    }
+            }
+        }
+
+        RelocateProtector(protector, protector.GetHomePosition());
+    }
+
+    bool IsFormationPlayer(Creature const& caster, Player const& player)
+    {
+        return player.IsAlive() && !player.IsGameMaster() && caster.InSamePhase(&player) &&
+            std::abs(player.GetPositionZ() - fallenProtectorsCenterPos.GetPositionZ()) <= RoomFloorTolerance;
+    }
+
+    constexpr float ProtectorCloseRange = 10.0f;
+    constexpr uint32 ReachCheckInterval = 200;
+    constexpr int32 PressureStackInterval = 2000;
+    constexpr int32 PressureDuration = 12 * IN_MILLISECONDS;
+    constexpr uint8 MaxPressureStacks = 8;
+    constexpr uint32 PressureBonusPerStack = 15;
+    constexpr uint32 LocalAttackRetry = 500;
+    constexpr uint32 SunShockCooldown = 30 * IN_MILLISECONDS;
+    constexpr int32 SunShockDamagePct = 70;
+    constexpr int32 DATA_SUN_SHOCK_TARGET = 100003;
+    constexpr uint32 RookStrikeDamage = 119000;
+    constexpr float RookStrikeAngle = float(M_PI / 2.0);
+
+    struct ProtectorReachAura
+    {
+        uint32 entry;
+        uint32 spell;
+    };
+
+    constexpr ProtectorReachAura ProtectorReachAuras[] =
+    {
+        { NPC_ROOK_STONETOE, SPELL_ROOK_REACH },
+        { NPC_HE_SOFTFOOT, SPELL_HE_REACH },
+        { NPC_SUN_TENDERHEART, SPELL_SUN_REACH },
+    };
+
+    bool IsWithinProtectorRange(Unit const& protector, Unit const& target)
+    {
+        return protector.InSamePhase(&target) && protector.GetExactDist(target) <= ProtectorCloseRange;
+    }
+
+    Player* GetProtectorAttacker(Unit* attacker)
+    {
+        return attacker ? attacker->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+    }
+
+    SpellMissInfo CheckProtectorSpellRange(Unit const& protector, Unit* attacker, SpellInfo const* spell)
+    {
+        Player* player = GetProtectorAttacker(attacker);
+        if (!player || !spell || IsWithinProtectorRange(protector, *player) || spell->HasEffect(SPELL_EFFECT_INTERRUPT_CAST))
+            return SPELL_MISS_NONE;
+
+        if (spell->HasEffect(SPELL_EFFECT_SCHOOL_DAMAGE) || spell->HasEffect(SPELL_EFFECT_WEAPON_DAMAGE) ||
+            spell->HasEffect(SPELL_EFFECT_WEAPON_DAMAGE_NOSCHOOL) || spell->HasEffect(SPELL_EFFECT_WEAPON_PERCENT_DAMAGE) ||
+            spell->HasEffect(SPELL_EFFECT_NORMALIZED_WEAPON_DMG) || spell->HasEffect(SPELL_EFFECT_DAMAGE_FROM_MAX_HEALTH_PCT) ||
+            spell->HasEffect(SPELL_EFFECT_HEALTH_LEECH) || spell->HasAura(SPELL_AURA_PERIODIC_DAMAGE))
+            return SPELL_MISS_IMMUNE;
+
+        return SPELL_MISS_NONE;
+    }
+
+    Player* FindPlayerInProtectorRange(Creature& protector)
+    {
+        Player* closest = nullptr;
+        float closestDistance = ProtectorCloseRange;
+        for (auto const& reference : protector.GetMap()->GetPlayers())
+            if (Player* player = reference.GetSource())
+                if (player->IsAlive() && !player->IsGameMaster() && IsWithinProtectorRange(protector, *player))
+                {
+                    float const distance = protector.GetExactDist(player);
+                    if (distance <= closestDistance)
+                    {
+                        closest = player;
+                        closestDistance = distance;
+                    }
+                }
+
+        return closest;
+    }
+
+    void StackProtectorPressure(Creature& protector, Player& player, uint32 spell)
+    {
+        if (Aura* pressure = player.GetAura(spell, protector.GetGUID()))
+        {
+            if (pressure->GetDuration() > PressureDuration - PressureStackInterval)
+                return;
+
+            if (pressure->GetStackAmount() < MaxPressureStacks)
+                pressure->SetStackAmount(pressure->GetStackAmount() + 1);
+            pressure->SetDuration(PressureDuration);
+        }
+        else if (Aura* pressure = protector.AddAura(spell, &player))
+        {
+            pressure->SetMaxDuration(PressureDuration);
+            pressure->SetDuration(PressureDuration);
+        }
+    }
+
+    uint32 ScaleProtectorPressure(Creature const& protector, Unit const& victim, uint32 spell, uint32 damage)
+    {
+        if (Aura const* pressure = victim.GetAura(spell, protector.GetGUID()))
+            return uint32(uint64(damage) * (100u + PressureBonusPerStack * pressure->GetStackAmount()) / 100u);
+
+        return damage;
+    }
+
+    bool IsInPoisonLine(Position const& origin, float direction, float length, Position const& target)
+    {
+        float const x = target.GetPositionX() - origin.GetPositionX();
+        float const y = target.GetPositionY() - origin.GetPositionY();
+        float const along = x * std::cos(direction) + y * std::sin(direction);
+        float const across = y * std::cos(direction) - x * std::sin(direction);
+        return along >= 0.0f && along <= length && std::abs(across) <= PoisonLineHalfWidth;
+    }
+
+    bool IsInCalamityGap(float angle, float gap)
+    {
+        return std::abs(std::remainder(angle - gap, float(2.0 * M_PI))) <= CalamityGapHalfAngle;
+    }
+
+    bool IsCalamityRay(Unit const& source)
+    {
+        return source.GetEntry() == WORLD_TRIGGER && source.GetUInt32Value(UNIT_FIELD_CREATED_BY_SPELL) == SPELL_CALAMITY;
+    }
+
+    bool IsBrewPool(Unit const& source)
+    {
+        return source.GetEntry() == WORLD_TRIGGER &&
+            source.GetUInt32Value(UNIT_FIELD_CREATED_BY_SPELL) == SPELL_CORRUPTED_BREW_DAMAGE;
+    }
+
+    void StartCalamityVisual(Unit& caster, AreaTrigger& area)
+    {
+        Position const start = caster.GetPosition();
+        float const direction = start.GetOrientation();
+        std::vector<Position> path = { start };
+        for (float distance = 4.0f; distance <= CalamityMaxRadius - CalamityInitialRadius; distance += 4.0f)
+        {
+            Position point;
+            if (!ProjectToArenaGround(caster, start, direction, distance, point))
+                break;
+            path.push_back(point);
+        }
+
+        if (path.size() > 1)
+        {
+            float const distance = start.GetExactDist2d(path.back());
+            area.SetVisualRadius(3.0f);
+            area.InitSpline(path, int32(distance * IN_MILLISECONDS / CalamitySpeed));
+        }
+        else
+            area.SetDuration(0);
+    }
+
+    const std::map<uint32, Position> invRookDespairType =
+    {
+        { NPC_EMBODIED_SORROW, { 1217.1f, 1030.7f, 418.08f, 3.26f } },
+        { NPC_EMBODIED_MISERY, { 1211.1f, 1026.7f, 418.08f, 0.17f } },
+        { NPC_EMBODIED_GLOOM, { 1209.1f, 1030.7f, 418.08f, 0.17f } },
+    };
+}
 
 const std::map<uint32, uint32> invCorruptedBrewType =
 {
@@ -282,33 +609,39 @@ class boss_rook_stonetoe : public CreatureScript
                 eventComplete = false;
             }
 
-            bool doneDesperateMeasuresPhase, doneDesperateMeasuresPhase2;
-            bool lotusScheduled;
+            MeasuresState measuresState = MeasuresState::FirstReady;
+            bool lotusScheduled = false;
+            bool preparingFrontal = false;
+            TaskScheduler formationAttacks;
+            uint32 formationTimer = 4000;
+            uint8 formationSlot = 0;
+            bool formationPaused = false;
             bool eventComplete;
             bool hasEvade;
-            bool allowAchiev;
-            ObjectGuid targetGUID;
-            uint32 corruptedBrewCounter;
-            uint32 markSummaryDistance;
-            std::set<uint64> markSenderGUIDs;
+            uint32 wipeCheckTimer = 1000;
+            uint32 reachCheckTimer = 0;
 
             void Reset() override
             {
                 events.Reset();
                 summons.DespawnAll();
                 scheduler.CancelAll();
+                formationAttacks.CancelAll();
+                formationTimer = 4000;
+                formationSlot = 0;
+                formationPaused = false;
                 me->SetReactState(REACT_DEFENSIVE);
+                SetCombatMovement(false);
 
-                doneDesperateMeasuresPhase  = false;
-                doneDesperateMeasuresPhase2 = false;
-
+                measuresState = MeasuresState::FirstReady;
                 lotusScheduled = false;
+                preparingFrontal = false;
+                me->SetStandState(UNIT_STAND_STATE_STAND);
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
                 hasEvade       = false;
-                allowAchiev    = false;
-                targetGUID = ObjectGuid::Empty;
-                corruptedBrewCounter = 0;
-                markSummaryDistance  = 0;
-                markSenderGUIDs.clear();
+                eventComplete = false;
+                wipeCheckTimer = 1000;
+                reachCheckTimer = 0;
 
                 if (instance)
                     instance->SetData(DATA_FALLEN_PROTECTORS, NOT_STARTED);
@@ -324,6 +657,7 @@ class boss_rook_stonetoe : public CreatureScript
 
             void JustEngagedWith(Unit* /*who*/) override
             {
+                PlaceProtectorAtStation(*me);
                 me->SetReactState(REACT_AGGRESSIVE);
 
                 if (Creature* heSoftfoot = me->FindNearestCreature(NPC_HE_SOFTFOOT, 300.0f, true))
@@ -338,79 +672,54 @@ class boss_rook_stonetoe : public CreatureScript
 
                 Talk(TALK_ROOK_AGGRO);
 
-                events.ScheduleEvent(EVENT_ROOK_VENGEFUL_STRIKES, 7000);
-                events.ScheduleEvent(EVENT_ROOK_CORRUPTED_BREW, 18000);
-                events.ScheduleEvent(EVENT_ROOK_CLASH, 45000);
-
                 events.ScheduleEvent(EVENT_BERSERK, (!IsHeroic() ? 15 : 10) * MINUTE * IN_MILLISECONDS);
 
                 if (instance)
                     instance->SetData(DATA_FALLEN_PROTECTORS, IN_PROGRESS);
 
+                events.ScheduleEvent(EVENT_ROOK_CLOSE_STRIKES, 8000);
                 _JustEngagedWith();
             }
 
-            void DamageTaken(Unit* /*attacker*/, uint32& damage) override
+            void DamageDealt(Unit* victim, uint32& damage, DamageEffectType damageType) override
             {
-                if (lotusScheduled)
+                if (victim && victim->ToPlayer() && damageType != NODAMAGE)
+                    damage = ScaleProtectorPressure(*me, *victim, SPELL_ROOK_REACH, damage);
+            }
+
+            SpellMissInfo SpellHitResult(Unit* attacker, SpellInfo const* spell, Spell const* /*instance*/) override
+            {
+                return CheckProtectorSpellRange(*me, attacker, spell);
+            }
+
+            void DamageTaken(Unit* attacker, uint32& damage) override
+            {
+                Player* player = GetProtectorAttacker(attacker);
+                if (!player || !IsWithinProtectorRange(*me, *player))
                 {
                     damage = 0;
                     return;
                 }
 
-                if (damage >= me->GetHealth() && !lotusScheduled)
-                {
-                    damage = 0;
-                    me->SetHealth(1);
-                    me->InterruptNonMeleeSpells(true);
-                    Talk(TALK_ROOK_BOND_OF_GOLDEN_LOTUS);
-                    Talk(TALK_ROOK_BOND_OF_GOLDEN_LOTUS_ANN);
-                    DoCast(me, SPELL_BOND_OF_THE_GOLDEN_LOTUS);
-                    lotusScheduled = true;
-                    events.Reset();
+                bool const defeated = HandleProtectorDamage(*me, damage, events, EVENT_ROOK_DESPERATE_MEASURES, measuresState, lotusScheduled);
+                if (!defeated)
                     return;
-                }
 
-                // Schedule Desperate Measures phase entrance.
-                if (me->HealthBelowPct(67) && !doneDesperateMeasuresPhase || me->HealthBelowPct(34) && !doneDesperateMeasuresPhase2)
-                {
-                    if (me->HasUnitState(UNIT_STATE_CASTING))
-                        return;
+                preparingFrontal = false;
 
-                    events.ScheduleEvent(EVENT_ROOK_DESPERATE_MEASURES, 500);
-                    if (!doneDesperateMeasuresPhase)
-                        doneDesperateMeasuresPhase = true;
-                    else
-                        doneDesperateMeasuresPhase2 = true;
-                    return;
-                }
-            }
-
-            void SetGUID(ObjectGuid guid, int32 /*type*/) override
-            {
-                markSenderGUIDs.insert(guid);
-
-                if (markSenderGUIDs.size() > 4 && markSummaryDistance > 99 && !allowAchiev)
-                    allowAchiev = true;
-            }
-
-            void SetData(uint32 type, uint32 data) override
-            {
-                switch (type)
-                {
-                    case TYPE_GO_LONG:
-                        markSummaryDistance += data;
-                        break;
-                    case TYPE_GO_LONG_CLEAR:
-                        markSummaryDistance = 0;
-                        markSenderGUIDs.clear();
-                        break;
-                }
+                Talk(TALK_ROOK_BOND_OF_GOLDEN_LOTUS_ANN);
+                Talk(TALK_ROOK_BOND_OF_GOLDEN_LOTUS);
+                scheduler.CancelAll();
             }
 
             void JustSummoned(Creature* summon) override
             {
                 summons.Summon(summon);
+            }
+
+            void SummonedCreatureDespawn(Creature* summon) override
+            {
+                summons.Despawn(summon);
             }
 
             void DespawnSummon(uint32 entry)
@@ -428,31 +737,13 @@ class boss_rook_stonetoe : public CreatureScript
                     Talk(ROOK_SAY_KILL);*/
             }
 
-            void DoAction(int32 actionId) override
-            {
-                switch (actionId)
-                {
-                    case ACTION_HEALED_BY_BOND_OF_LOTUS:
-                        lotusScheduled = false;
-                        scheduler.CancelAll();
-
-                        events.ScheduleEvent(EVENT_ROOK_VENGEFUL_STRIKES, 7000);
-                        events.ScheduleEvent(EVENT_ROOK_CORRUPTED_BREW, 18000);
-                        events.ScheduleEvent(EVENT_ROOK_CLASH, 45000);
-                        break;
-                    case ACTION_REMOVE_CLASH:
-                        if (!me->HasAura(SPELL_MISSERY_SORROW_GLOOM))
-                            me->RemoveChanneledCast(targetGUID);
-                        break;
-                }
-            }
-
             void EnterEvadeMode(EvadeReason why = EVADE_REASON_OTHER) override
             {
                 if (hasEvade)
                     return;
 
                 hasEvade = true;
+                formationAttacks.CancelAll();
 
                 if (me->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE))
                     me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
@@ -468,6 +759,7 @@ class boss_rook_stonetoe : public CreatureScript
                     instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_CORRUPTED_BREW_DAMAGE);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_CORRUPTION_KICK_EFF);
+                    RemoveProtectorReachAuras();
                     instance->DoRemoveBloodLustDebuffSpellOnPlayers();
                 }
 
@@ -486,6 +778,8 @@ class boss_rook_stonetoe : public CreatureScript
             {
                 if (type == TYPE_BOND_OF_LOTUS)
                     return lotusScheduled ? 1 : 0;
+                if (type == DATA_PROTECTOR_MEASURES)
+                    return uint32(measuresState);
 
                 return 0;
             }
@@ -499,14 +793,16 @@ class boss_rook_stonetoe : public CreatureScript
 
             void JustDied(Unit* killer) override
             {
+                formationAttacks.CancelAll();
                 _JustDied();
 
                 if (instance)
                 {
                     instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
+                    RemoveProtectorReachAuras();
                     instance->DoRemoveBloodLustDebuffSpellOnPlayers();
 
-                    if (allowAchiev)
+                    if (!instance->GetData(DATA_LFR))
                         instance->DoUpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_BE_SPELL_TARGET, SPELL_GO_LONG);
                 }
             }
@@ -515,15 +811,36 @@ class boss_rook_stonetoe : public CreatureScript
             {
                 scheduler.Update(diff);
 
-                if (!UpdateVictim())
-                    return;
-
-                if (hasProtectorsEncounterDone() && !eventComplete)
+                if (!eventComplete && instance && instance->GetBossState(DATA_FALLEN_PROTECTORS) == IN_PROGRESS)
                 {
-                    eventComplete = true;
-                    HandleFinishEncounter();
-                    return;
+                    if (wipeCheckTimer <= diff)
+                    {
+                        wipeCheckTimer = 1000;
+                        if (!FindLivingRaidPlayer())
+                        {
+                            EnterEvadeMode();
+                            return;
+                        }
+                    }
+                    else
+                        wipeCheckTimer -= diff;
+
+                    if (AreAllProtectorsDefeated())
+                    {
+                        if (Player* player = FindLivingRaidPlayer())
+                        {
+                            eventComplete = true;
+                            FinishEncounter(*player);
+                        }
+                        return;
+                    }
+
+                    UpdateFormationAttacks(diff);
+                    UpdateProtectorReachAuras(diff);
                 }
+
+                if (lotusScheduled || (!preparingFrontal && !UpdateVictim()))
+                    return;
 
                 if (me->HasUnitState(UNIT_STATE_CASTING))
                     return;
@@ -534,82 +851,56 @@ class boss_rook_stonetoe : public CreatureScript
                 {
                     switch (eventId)
                     {
-                        case EVENT_ROOK_VENGEFUL_STRIKES:
-                            if (Unit* target = me->GetVictim())
-                                DoCast(target, SPELL_VENGEFUL_STRIKES);
-
-                            events.ScheduleEvent(EVENT_ROOK_VENGEFUL_STRIKES, 21000);
-                            break;
-
-                        case EVENT_ROOK_CORRUPTED_BREW:
-                            if (IsHeroic() && ++corruptedBrewCounter % 2 == 0)
-                                DoCast(me, SPELL_CORRUPTED_BREW_OVERPOWER, true);
-
-                            DoCast(me, SPELL_CORRUPTED_BREW);
-                            events.ScheduleEvent(EVENT_ROOK_CORRUPTED_BREW, urand(17000, 25000));
-                            break;
-
-                        case EVENT_ROOK_CLASH:
-                            if (Unit* target = me->GetVictim())
-                                targetGUID = target->GetGUID();
-
-                            // Not use this spell during any Measures phase
-                            if (isAnyMeasuresPhase())
-                            {
-                                events.RescheduleEvent(EVENT_ROOK_CLASH, 2 * IN_MILLISECONDS);
-                                break;
-                            }
-
-                            DoCast(me, SPELL_CLASH);
-                            events.ScheduleEvent(EVENT_ROOK_CORRUPTION_KICK, 1 * IN_MILLISECONDS);
-                            events.ScheduleEvent(EVENT_ROOK_CLASH, 46000);
-                            break;
-                        case EVENT_ROOK_CORRUPTION_KICK:
-                            Talk(ROOK_SAY_CORRUPTION_KICK);
-                            me->StopMoving();
-                            me->GetMotionMaster()->Clear();
-
-                            DoCast(me, SPELL_CORRUPTION_KICK);
+                        case EVENT_ROOK_CLOSE_STRIKES:
+                            if (!HasProtectorMeasures(*me, true))
+                                if (Player* target = FindPlayerInProtectorRange(*me))
+                                {
+                                    BeginFrontal(*target);
+                                    events.ScheduleEvent(EVENT_ROOK_CLOSE_STRIKES, 16000);
+                                    break;
+                                }
+                            events.ScheduleEvent(EVENT_ROOK_CLOSE_STRIKES, LocalAttackRetry);
                             break;
 
                         case EVENT_ROOK_DESPERATE_MEASURES:
+                            if (!StartProtectorMeasures(*me, events, EVENT_ROOK_DESPERATE_MEASURES, measuresState))
+                                break;
+
+                            preparingFrontal = false;
+
                             Talk(TALK_ROOK_DESPERATE_ANN);
                             Talk(TALK_ROOK_DESPERATE);
 
                             me->RemoveAurasDueToSpell(SPELL_CORRUPTED_BREW_OVERPOWER);
                             me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
 
-                            // Cancel the normal events.
-                            events.CancelEvent(EVENT_ROOK_VENGEFUL_STRIKES);
-                            events.CancelEvent(EVENT_ROOK_CORRUPTED_BREW);
-                            events.CancelEvent(EVENT_ROOK_CORRUPTION_KICK);
-
-                            // On Normal difficulty Clash is not cast during this phase. Also the boss does not move.
-                            events.CancelEvent(EVENT_ROOK_CLASH);
                             me->AddAura(SPELL_ROOT_GENERIC, me);
 
                             DoCast(me, SPELL_MISSERY_SORROW_GLOOM);
 
-                            for (auto&& itr : invRookDespairType)
-                                if (Creature* rookSpirits = me->SummonCreature(itr.first, fallenProtectorsCenterPos.GetPositionX() + frand(-2.0f, 2.0f), fallenProtectorsCenterPos.GetPositionY() + frand(-2.0f, 2.0f), 450.5f, 0.0f, TEMPSUMMON_CORPSE_DESPAWN, 1000ms))
-                                    rookSpirits->GetMotionMaster()->MoveJump(itr.second.GetPositionX(), itr.second.GetPositionY(), itr.second.GetPositionZ(), 15.0f, 15.0f, EVENT_JUMP);
+                            for (auto const& [entry, landing] : invRookDespairType)
+                                if (Creature* spirit = me->SummonCreature(entry, fallenProtectorsCenterPos.GetPositionX() + frand(-2.0f, 2.0f), fallenProtectorsCenterPos.GetPositionY() + frand(-2.0f, 2.0f), 450.5f, 0.0f, TEMPSUMMON_CORPSE_DESPAWN, 1000ms))
+                                    spirit->GetMotionMaster()->MoveJump(landing, 15.0f, 15.0f);
 
 
                             scheduler
                                 .Schedule(Seconds(2), [this](TaskContext context)
                             {
-                                if (me->HasAura(SPELL_MISSERY_SORROW_GLOOM) && !isAnyEmbodiedAlive())
+                                if (!HasLivingMeasuresSpirit())
                                 {
                                     me->RemoveAurasDueToSpell(SPELL_ROOT_GENERIC);
                                     me->RemoveAurasDueToSpell(SPELL_MISSERY_SORROW_GLOOM);
+                                    CompleteProtectorMeasures(measuresState);
 
                                     me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
 
-                                    // Reschedule the normal events.
-                                    events.ScheduleEvent(EVENT_ROOK_VENGEFUL_STRIKES, 7000);
-                                    events.ScheduleEvent(EVENT_ROOK_CORRUPTED_BREW, 18000);
-
-                                    events.ScheduleEvent(EVENT_ROOK_CLASH, 45000);
+                                    if (measuresState == MeasuresState::Finished)
+                                    {
+                                        SetCombatMovement(true);
+                                        DoStartMovement(me->GetVictim());
+                                    }
+                                    else
+                                        PlaceProtectorAtStation(*me);
                                 }
                                 else
                                     context.Repeat(Seconds(1));
@@ -626,70 +917,340 @@ class boss_rook_stonetoe : public CreatureScript
                     }
                 }
 
-                // Rook does not melee in Desperate Measures phases.
-                if (!me->HasAura(SPELL_MISSERY_SORROW_GLOOM))
+                if (!IsMeasuresActive(measuresState) && !IsMeasuresPending(measuresState) && !preparingFrontal)
                     DoMeleeAttackIfReady();
 
                 EnterEvadeIfOutOfCombatArea(diff);
             }
 
             private:
-                bool hasProtectorsEncounterDone()
+                void BeginFrontal(Player const& target)
                 {
-                    for (auto&& itr : protectorsList)
-                        if (Creature* fallenProtector = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(itr) : ObjectGuid::Empty))
-                            if (!fallenProtector->AI()->GetData(TYPE_BOND_OF_LOTUS))
-                                return false;
+                    preparingFrontal = true;
+                    Position const origin = me->GetPosition();
+                    float const facing = origin.GetAngle(&target);
+                    me->StopMoving();
+                    me->GetMotionMaster()->MoveIdle();
+                    me->SetFacingTo(facing);
+                    me->HandleEmoteCommand(EMOTE_ONESHOT_ROAR);
+                    me->TextEmote("Rook prepares Vengeful Strikes. Move out of his front!", nullptr, true);
+                    for (float distance : { 4.0f, 8.0f })
+                        for (float offset : { -RookStrikeAngle / 2.5f, 0.0f, RookStrikeAngle / 2.5f })
+                        {
+                            Position marker;
+                            if (ProjectToArenaGround(*me, origin, facing + offset, distance, marker))
+                                ShowGroundMarker(marker, FormationWarning);
+                        }
+
+                    scheduler.Schedule(FormationWarning, [this, facing](TaskContext)
+                    {
+                        if (!preparingFrontal)
+                            return;
+
+                        preparingFrontal = false;
+                        if (!HasProtectorMeasures(*me, true))
+                        {
+                            me->SetFacingTo(facing);
+                            DoCast(me, SPELL_VENGEFUL_STRIKES_DAMAGE, true);
+                        }
+
+                        if (measuresState == MeasuresState::Finished)
+                            DoStartMovement(me->GetVictim());
+                    });
+                }
+
+                Creature* GetStationedProtector(uint32 entry)
+                {
+                    if (Creature* protector = GetProtector(*me, entry))
+                        if (protector->IsAlive() && protector->IsAIEnabled)
+                        {
+                            MeasuresState const state = MeasuresState(protector->AI()->GetData(DATA_PROTECTOR_MEASURES));
+                            if (state == MeasuresState::FirstReady || state == MeasuresState::SecondReady)
+                                return protector;
+                        }
+
+                    return nullptr;
+                }
+
+                void RemoveProtectorReachAuras()
+                {
+                    for (ProtectorReachAura const& reach : ProtectorReachAuras)
+                        instance->DoRemoveAurasDueToSpellOnPlayers(reach.spell);
+                }
+
+                void UpdateProtectorReachAuras(uint32 diff)
+                {
+                    if (reachCheckTimer > diff)
+                    {
+                        reachCheckTimer -= diff;
+                        return;
+                    }
+
+                    reachCheckTimer = ReachCheckInterval;
+                    if (HasProtectorMeasures(*me, true))
+                    {
+                        RemoveProtectorReachAuras();
+                        return;
+                    }
+
+                    for (ProtectorReachAura const& reach : ProtectorReachAuras)
+                    {
+                        Creature* protector = GetProtector(*me, reach.entry);
+                        if (!protector || !protector->IsAlive() || !protector->IsAIEnabled || !protector->IsInCombat() ||
+                            protector->AI()->GetData(TYPE_BOND_OF_LOTUS))
+                        {
+                            instance->DoRemoveAurasDueToSpellOnPlayers(reach.spell);
+                            continue;
+                        }
+
+                        for (auto const& reference : me->GetMap()->GetPlayers())
+                        {
+                            Player* player = reference.GetSource();
+                            if (!player)
+                                continue;
+
+                            if (player->IsAlive() && !player->IsGameMaster() && IsWithinProtectorRange(*protector, *player))
+                                StackProtectorPressure(*protector, *player, reach.spell);
+                        }
+                    }
+                }
+
+                void UpdateFormationAttacks(uint32 diff)
+                {
+                    if (HasProtectorMeasures(*me, true))
+                    {
+                        if (!formationPaused)
+                        {
+                            formationAttacks.CancelAll();
+                            summons.DespawnEntry(WORLD_TRIGGER);
+                            formationPaused = true;
+                        }
+                        return;
+                    }
+
+                    if (formationPaused)
+                    {
+                        formationPaused = false;
+                        formationTimer = std::max(formationTimer, 2000u);
+                    }
+
+                    formationAttacks.Update(diff);
+                    if (formationTimer > diff)
+                    {
+                        formationTimer -= diff;
+                        return;
+                    }
+
+                    formationTimer = FormationAttackInterval;
+                    uint32 const entry = protectorsList[formationSlot];
+                    formationSlot = (formationSlot + 1) % protectorsList.size();
+                    Creature* caster = GetStationedProtector(entry);
+                    Player* target = FindLivingRaidPlayer();
+                    if (!caster || !target)
+                        return;
+
+                    switch (entry)
+                    {
+                        case NPC_ROOK_STONETOE:
+                            caster->TextEmote("Rook throws two barrels. Watch where they land!", nullptr, true);
+                            WarnBrewImpact(*target);
+                            formationAttacks.Schedule(Milliseconds(950), [this](TaskContext)
+                            {
+                                if (Player* player = FindLivingRaidPlayer())
+                                    WarnBrewImpact(*player);
+                            });
+                            break;
+                        case NPC_HE_SOFTFOOT:
+                            WarnPoisonLine(*caster, *target);
+                            break;
+                        case NPC_SUN_TENDERHEART:
+                            WarnCalamity(*caster, *target);
+                            break;
+                    }
+                }
+
+                void ShowGroundMarker(Position const& pos, Milliseconds lifetime, uint32 sourceSpell = 0)
+                {
+                    Creature* marker = me->SummonTrigger(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(),
+                        pos.GetOrientation(), uint32(lifetime.count()));
+                    if (!marker)
+                        return;
+
+                    if (sourceSpell)
+                        marker->SetUInt32Value(UNIT_FIELD_CREATED_BY_SPELL, sourceSpell);
+                    marker->CastSpell(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), SPELL_NOXIOUS_POISON_AT, true);
+                    if (AreaTrigger* area = marker->GetAreaTrigger(SPELL_NOXIOUS_POISON_AT))
+                        if (area->GetDuration() > lifetime.count())
+                            area->SetDuration(int32(lifetime.count()));
+                }
+
+                void WarnBrewImpact(Player const& target)
+                {
+                    Creature* rook = GetStationedProtector(NPC_ROOK_STONETOE);
+                    Position ground;
+                    if (!rook || !GetArenaGround(*rook, target.GetPositionX(), target.GetPositionY(), ground))
+                        return;
+
+                    ShowGroundMarker(ground, FormationWarning);
+                    formationAttacks.Schedule(FormationWarning, [this, ground](TaskContext)
+                    {
+                        if (Creature* source = GetStationedProtector(NPC_ROOK_STONETOE))
+                        {
+                            source->CastSpell(ground.GetPositionX(), ground.GetPositionY(), ground.GetPositionZ(),
+                                SPELL_CORRUPTED_BREW_DAMAGE, true);
+                            ShowGroundMarker(ground, Seconds(5), SPELL_CORRUPTED_BREW_DAMAGE);
+                        }
+                    });
+                }
+
+                void WarnPoisonLine(Creature& he, Player& target)
+                {
+                    Position const origin = he.GetPosition();
+                    float const direction = origin.GetAngle(&target);
+                    he.SetFacingTo(direction);
+                    he.HandleEmoteCommand(EMOTE_ONESHOT_SPELL_PRECAST);
+                    he.TextEmote("He prepares a line of poison. Step sideways!", nullptr, true);
+                    float markedLength = 0.0f;
+                    for (float distance = 2.5f; distance <= PoisonLineLength; distance += 5.0f)
+                    {
+                        Position marker;
+                        if (!ProjectToArenaGround(he, origin, direction, distance, marker))
+                            break;
+                        ShowGroundMarker(marker, FormationWarning);
+                        markedLength = std::min(PoisonLineLength, distance + 2.5f);
+                    }
+
+                    if (markedLength == 0.0f)
+                        return;
+
+                    formationAttacks.Schedule(FormationWarning, [this, origin, direction, markedLength](TaskContext)
+                    {
+                        if (Creature* source = GetStationedProtector(NPC_HE_SOFTFOOT))
+                        {
+                            for (auto const& reference : source->GetMap()->GetPlayers())
+                                if (Player* player = reference.GetSource())
+                                    if (IsFormationPlayer(*source, *player) && IsInPoisonLine(origin, direction, markedLength, *player))
+                                        source->CastCustomSpell(player, SPELL_MARK_OF_ANGUISH_DAMAGE, &PoisonLineDamage, nullptr, nullptr, true);
+                        }
+                    });
+                }
+
+                void WarnCalamity(Creature& sun, Player const& target)
+                {
+                    Position const origin = sun.GetPosition();
+                    float const towardsPlayer = origin.GetAngle(&target);
+                    float const distance = std::clamp(origin.GetExactDist2d(&target), 12.0f, 38.0f);
+                    float const offset = float(M_PI / 4.0);
+                    Position safeGround;
+                    float gap = towardsPlayer + offset;
+                    if (!ProjectToArenaGround(sun, origin, gap, distance, safeGround))
+                    {
+                        gap = towardsPlayer - offset;
+                        if (!ProjectToArenaGround(sun, origin, gap, distance, safeGround))
+                            gap = origin.GetAngle(&fallenProtectorsCenterPos);
+                    }
+
+                    sun.TextEmote("Calamity is gathering. Find the gap in the ring!", nullptr, true);
+                    for (uint8 i = 0; i < 8; ++i)
+                    {
+                        float const angle = float(2.0 * M_PI) * i / 8.0f;
+                        Position marker;
+                        if (!IsInCalamityGap(angle, gap) && ProjectToArenaGround(sun, origin, angle, CalamityInitialRadius, marker))
+                            ShowGroundMarker(marker, FormationWarning);
+                    }
+
+                    formationAttacks.Schedule(FormationWarning, [this, origin, gap](TaskContext)
+                    {
+                        if (Creature* source = GetStationedProtector(NPC_SUN_TENDERHEART))
+                            StartCalamity(*source, origin, gap);
+                    });
+                }
+
+                void StartCalamity(Creature& sun, Position const& origin, float gap)
+                {
+                    for (uint8 i = 0; i < 48; ++i)
+                    {
+                        float const angle = float(2.0 * M_PI) * i / 48.0f;
+                        Position marker;
+                        if (IsInCalamityGap(angle, gap) || !ProjectToArenaGround(sun, origin, angle, CalamityInitialRadius, marker))
+                            continue;
+
+                        marker.SetOrientation(angle);
+                        ShowGroundMarker(marker, Seconds(5), SPELL_CALAMITY);
+                    }
+
+                    formationAttacks.Schedule(Milliseconds(100), [this, origin, gap, radius = CalamityInitialRadius,
+                        hitPlayers = std::vector<ObjectGuid>()](TaskContext context) mutable
+                    {
+                        Creature* source = GetStationedProtector(NPC_SUN_TENDERHEART);
+                        if (!source)
+                            return;
+
+                        SpellInfo const* wave = sSpellMgr->GetSpellInfo(SPELL_CALAMITY_DAMAGE, source->GetMap()->GetDifficulty());
+                        if (!wave)
+                            return;
+
+                        int32 const waveDamagePct = wave->Effects[EFFECT_0].BasePoints;
+                        float const nextRadius = std::min(CalamityMaxRadius, radius + CalamitySpeed / 10.0f);
+                        for (auto const& reference : source->GetMap()->GetPlayers())
+                            if (Player* player = reference.GetSource())
+                            {
+                                float const distance = origin.GetExactDist2d(player);
+                                if (IsFormationPlayer(*source, *player) && distance >= radius - 1.5f &&
+                                    distance <= nextRadius + 1.5f && !IsInCalamityGap(origin.GetAngle(player), gap) &&
+                                    std::find(hitPlayers.begin(), hitPlayers.end(), player->GetGUID()) == hitPlayers.end())
+                                {
+                                    source->CastCustomSpell(player, SPELL_CALAMITY_DAMAGE, &waveDamagePct, nullptr, nullptr, true);
+                                    hitPlayers.push_back(player->GetGUID());
+                                }
+                            }
+
+                        radius = nextRadius;
+                        if (radius < CalamityMaxRadius)
+                            context.Repeat(Milliseconds(100));
+                    });
+                }
+
+                Player* FindLivingRaidPlayer()
+                {
+                    for (auto const& reference : me->GetMap()->GetPlayers())
+                        if (Player* player = reference.GetSource())
+                            if (player->IsAlive() && !player->IsGameMaster() && me->IsWithinDistInMap(player, 200.0f))
+                                return player;
+
+                    return nullptr;
+                }
+
+                bool AreAllProtectorsDefeated()
+                {
+                    for (uint32 entry : protectorsList)
+                    {
+                        Creature* protector = GetProtector(*me, entry);
+                        if (!protector || !protector->IsAlive() || !protector->IsAIEnabled || !protector->AI()->GetData(TYPE_BOND_OF_LOTUS))
+                            return false;
+                    }
 
                     return true;
                 }
 
-                void HandleFinishEncounter()
+                void FinishEncounter(Player& player)
                 {
-                    if (Player* target = me->FindNearestPlayer(200.0f))
-                    {
-                        for (auto&& itr : protectorsList)
-                            if (Creature* fallenProtector = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(itr) : ObjectGuid::Empty))
-                                target->Kill(fallenProtector);
+                    for (uint32 entry : protectorsList)
+                        if (entry != me->GetEntry())
+                            if (Creature* protector = GetProtector(*me, entry))
+                                player.Kill(protector);
 
-                        JustDied(target);
-                    }
-
-                    // Cho Past Event
+                    player.Kill(me);
                     if (Creature* lorewalkerCho = me->FindNearestCreature(NPC_LOREWALKER_CHO, 100.0f))
                         lorewalkerCho->AI()->DoAction(ACTION_CHO_PAST_PROTECTORS);
                 }
 
-                bool isAnyMeasuresPhase()
+                bool HasLivingMeasuresSpirit() const
                 {
-                    // Doesn`t matter in HC
-                    if (IsHeroic())
-                        return false;
-
-                    if (Creature* he = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_HE_SOFTFOOT) : ObjectGuid::Empty))
-                        if (he->HasAura(SPELL_MARK_OF_ANGUISH_VISUAL))
-                            return true;
-
-                    if (Creature* sun = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_SUN_TENDERHEART) : ObjectGuid::Empty))
-                        if (sun->HasAura(SPELL_DARK_MEDITATION_VISUAL))
-                            return true;
-
-                    return false;
-                }
-
-                bool isAnyEmbodiedAlive()
-                {
-                    std::list<Creature*> embodiedList;
-
-                    for (auto&& itr : invRookDespairType)
-                        GetCreatureListWithEntryInGrid(embodiedList, me, itr.first, 300.0f);
-
-                    // Remove Visual Triggers
-                    embodiedList.remove_if([=](Creature* target) { return target && target->AI()->GetData(TYPE_EMBODIED_TRIGGER); });
-
-                    for (auto&& itr : embodiedList)
-                        if (itr->IsAlive())
-                            return true;
+                    for (ObjectGuid const& guid : summons)
+                        if (Creature* spirit = ObjectAccessor::GetCreature(*me, guid))
+                            if (spirit->IsAlive() && invRookDespairType.count(spirit->GetEntry()))
+                                return true;
 
                     return false;
                 }
@@ -711,8 +1272,8 @@ class boss_he_softfoot : public CreatureScript
         {
             boss_he_softfootAI(Creature* creature) : BossAI(creature, DATA_FALLEN_PROTECTORS) { }
 
-            bool doneDesperateMeasuresPhase, doneDesperateMeasuresPhase2;
-            bool lotusScheduled;
+            MeasuresState measuresState = MeasuresState::FirstReady;
+            bool lotusScheduled = false;
             bool hasEvade;
             ObjectGuid noxGUID;
 
@@ -722,11 +1283,12 @@ class boss_he_softfoot : public CreatureScript
                 summons.DespawnAll();
                 scheduler.CancelAll();
                 me->SetReactState(REACT_DEFENSIVE);
+                SetCombatMovement(false);
 
-                doneDesperateMeasuresPhase  = false;
-                doneDesperateMeasuresPhase2 = false;
-
+                measuresState = MeasuresState::FirstReady;
                 lotusScheduled = false;
+                me->SetStandState(UNIT_STAND_STATE_STAND);
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
                 hasEvade = false;
                 noxGUID = ObjectGuid::Empty;
 
@@ -749,6 +1311,7 @@ class boss_he_softfoot : public CreatureScript
 
             void JustEngagedWith(Unit* /*who*/) override
             {
+                PlaceProtectorAtStation(*me);
                 me->SetReactState(REACT_AGGRESSIVE);
 
                 if (Creature* rookStonetoe = me->FindNearestCreature(NPC_ROOK_STONETOE, 300.0f, true))
@@ -761,10 +1324,7 @@ class boss_he_softfoot : public CreatureScript
                 if (instance)
                     instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
 
-                events.ScheduleEvent(EVENT_HE_GARROTE, 15000);
-                events.ScheduleEvent(EVENT_HE_GOUGE, 23000);
-                events.ScheduleEvent(EVENT_HE_POISON_DAGGERS, 45000);
-
+                events.ScheduleEvent(EVENT_HE_CLOSE_GOUGE, 11000);
                 _JustEngagedWith();
             }
 
@@ -788,46 +1348,41 @@ class boss_he_softfoot : public CreatureScript
                 return noxGUID;
             }
 
-            void DamageDealt(Unit* victim, uint32& /*damage*/, DamageEffectType damageType) override
+            void DamageDealt(Unit* victim, uint32& damage, DamageEffectType damageType) override
             {
-                if (victim && victim->GetGUID() != GetGUID(0))
+                if (!victim)
+                    return;
+
+                if (victim->GetGUID() != GetGUID(0))
                     SetGUID(victim->GetGUID(), 0);
+                if (victim->ToPlayer() && damageType != NODAMAGE)
+                    damage = ScaleProtectorPressure(*me, *victim, SPELL_HE_REACH, damage);
             }
 
-            void DamageTaken(Unit* /*attacker*/, uint32& damage) override
+            SpellMissInfo SpellHitResult(Unit* attacker, SpellInfo const* spell, Spell const* /*instance*/) override
             {
-                if (lotusScheduled)
+                return CheckProtectorSpellRange(*me, attacker, spell);
+            }
+
+            void DamageTaken(Unit* attacker, uint32& damage) override
+            {
+                Player* player = GetProtectorAttacker(attacker);
+                if (!player || !IsWithinProtectorRange(*me, *player))
                 {
                     damage = 0;
                     return;
                 }
 
-                if (damage >= me->GetHealth() && !lotusScheduled)
-                {
-                    damage = 0;
-                    me->SetHealth(1);
-                    me->InterruptNonMeleeSpells(true);
-                    Talk(TALK_HE_BOND_OF_GOLDEN_LOTUS);
-                    Talk(TALK_HE_BOND_OF_GOLDEN_LOTUS_ANN);
-                    DoCast(me, SPELL_BOND_OF_THE_GOLDEN_LOTUS);
-                    lotusScheduled = true;
-                    events.Reset();
+                bool const defeated = HandleProtectorDamage(*me, damage, events, EVENT_HE_DESPERATE_MEASURES, measuresState, lotusScheduled);
+                if (!defeated)
                     return;
-                }
 
-                // Schedule Desperate Measures phase entrance.
-                if (me->HealthBelowPct(67) && !doneDesperateMeasuresPhase || me->HealthBelowPct(34) && !doneDesperateMeasuresPhase2)
-                {
-                    if (me->HasUnitState(UNIT_STATE_CASTING))
-                        return;
-
-                    events.ScheduleEvent(EVENT_HE_DESPERATE_MEASURES, 500);
-                    if (!doneDesperateMeasuresPhase)
-                        doneDesperateMeasuresPhase = true;
-                    else
-                        doneDesperateMeasuresPhase2 = true;
-                    return;
-                }
+                Talk(TALK_HE_BOND_OF_GOLDEN_LOTUS_ANN);
+                Talk(TALK_HE_BOND_OF_GOLDEN_LOTUS);
+                scheduler.CancelAll();
+                me->RemoveAllAreasTrigger();
+                if (instance)
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_HE_GARROTE);
             }
 
             void JustSummoned(Creature* summon) override
@@ -835,7 +1390,7 @@ class boss_he_softfoot : public CreatureScript
                 summons.Summon(summon);
                 summon->setActive(true);
 
-                if (me->IsInCombat())
+                if (summon->GetEntry() != NPC_EMBODIED_ANGUISH && me->IsInCombat())
                     summon->SetInCombatWithZone();
             }
 
@@ -848,24 +1403,12 @@ class boss_he_softfoot : public CreatureScript
                     itr->DespawnOrUnsummon();
             }
 
-            void DoAction(int32 actionId) override
-            {
-                switch (actionId)
-                {
-                    case ACTION_HEALED_BY_BOND_OF_LOTUS:
-                        lotusScheduled = false;
-
-                        events.ScheduleEvent(EVENT_HE_GARROTE, 15000);
-                        events.ScheduleEvent(EVENT_HE_GOUGE, 23000);
-                        events.ScheduleEvent(EVENT_HE_POISON_DAGGERS, 45000);
-                        break;
-                }
-            }
-
             uint32 GetData(uint32 type) const override
             {
                 if (type == TYPE_BOND_OF_LOTUS)
                     return lotusScheduled ? 1 : 0;
+                if (type == DATA_PROTECTOR_MEASURES)
+                    return uint32(measuresState);
 
                 return 0;
             }
@@ -895,7 +1438,6 @@ class boss_he_softfoot : public CreatureScript
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_HE_GOUGE_DMG_STUN);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_MARK_OF_ANGUISH_MAIN);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_MARK_OF_ANGUISH_TRANSFER);
-                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHADOW_WEAKNESS_AURA);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHADOW_WEAKNESS);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_DEBILITATION);
                     instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
@@ -922,7 +1464,9 @@ class boss_he_softfoot : public CreatureScript
 
             void JustDied(Unit* killer) override
             {
-                _JustDied();
+                events.Reset();
+                summons.DespawnAll();
+                scheduler.CancelAll();
 
                 if (instance)
                 {
@@ -930,7 +1474,6 @@ class boss_he_softfoot : public CreatureScript
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_HE_GOUGE_DMG_STUN);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_MARK_OF_ANGUISH_MAIN);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_MARK_OF_ANGUISH_TRANSFER);
-                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHADOW_WEAKNESS_AURA);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHADOW_WEAKNESS);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_DEBILITATION);
                     instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
@@ -944,7 +1487,7 @@ class boss_he_softfoot : public CreatureScript
             {
                 scheduler.Update(diff);
 
-                if (!UpdateVictim())
+                if (lotusScheduled || !UpdateVictim())
                     return;
 
                 events.Update(diff);
@@ -956,96 +1499,61 @@ class boss_he_softfoot : public CreatureScript
                 {
                     switch (eventId)
                     {
-                        case EVENT_HE_GARROTE:
-                            DoCast(me, SPELL_SHADOWSTEP_SELECTOR);
-                            events.ScheduleEvent(EVENT_HE_GARROTE, IsHeroic() ? urand(20000, 26000) : urand(30000, 46000));
-                            break;
-
-                        case EVENT_HE_GOUGE:
-                            Talk(TALK_HE_GOUGE_ANN, me->GetVictim());
-                            DoCast(me->GetVictim(), SPELL_HE_GOUGE);
-                            events.ScheduleEvent(EVENT_HE_GOUGE, urand(30000, 41000));
-                            break;
-
-                        case EVENT_HE_POISON_DAGGERS:
-                            if (!me->HasAura(SPELL_INSTANT_POISON) && !me->HasAura(SPELL_NOXIOUS_POISON)) // First cast, no poison selected yet, select random one.
-                            {
-                                uint32 poisonChoice = urand(0, 1);
-                                Talk(poisonChoice ? TALK_HE_ANNOUNCE_NOXIOUS_POISON : TALK_HE_ANNOUNCE_INSTANT_POISON);
-                                DoCast(me, poisonChoice ? SPELL_NOXIOUS_POISON : SPELL_INSTANT_POISON);
-                            }
-                            else if (me->HasAura(SPELL_INSTANT_POISON))                                   // Has Instant Poison, select Noxious Poison.
-                            {
-                                Talk(TALK_HE_ANNOUNCE_NOXIOUS_POISON);
-                                me->RemoveAurasDueToSpell(SPELL_INSTANT_POISON);
-                                DoCast(me, SPELL_NOXIOUS_POISON);
-                            }
-                            else                                                                          // Has Noxious Poison, select Instant Poison.
-                            {
-                                Talk(TALK_HE_ANNOUNCE_INSTANT_POISON);
-                                me->RemoveAurasDueToSpell(SPELL_NOXIOUS_POISON);
-                                DoCast(me, SPELL_INSTANT_POISON);
-                            }
-                            events.ScheduleEvent(EVENT_HE_POISON_DAGGERS, 46000);
+                        case EVENT_HE_CLOSE_GOUGE:
+                            if (!HasProtectorMeasures(*me, true))
+                                if (Player* target = FindPlayerInProtectorRange(*me))
+                                {
+                                    Talk(TALK_HE_GOUGE_ANN, target);
+                                    ObjectGuid const targetGuid = target->GetGUID();
+                                    scheduler.Schedule(Milliseconds(1200), [this, targetGuid](TaskContext)
+                                    {
+                                        if (!HasProtectorMeasures(*me, true))
+                                            if (Player* victim = ObjectAccessor::GetPlayer(*me, targetGuid))
+                                                if (victim->IsAlive() && IsWithinProtectorRange(*me, *victim))
+                                                    DoCast(victim, SPELL_HE_GOUGE, true);
+                                    });
+                                    events.ScheduleEvent(EVENT_HE_CLOSE_GOUGE, 18000);
+                                    break;
+                                }
+                            events.ScheduleEvent(EVENT_HE_CLOSE_GOUGE, LocalAttackRetry);
                             break;
 
                         case EVENT_HE_DESPERATE_MEASURES:
+                            if (!StartProtectorMeasures(*me, events, EVENT_HE_DESPERATE_MEASURES, measuresState))
+                                break;
+
                             Talk(TALK_HE_DESPERATE);
                             Talk(TALK_HE_DESPERATE_ANN);
 
-                            // Remove Garrote effect from players and Noxious Poison trigger aura from boss.
-                            me->RemoveAurasDueToSpell(SPELL_NOXIOUS_POISON);
-                            me->RemoveAllAreasTrigger();
-
-                            if (instance)
-                                instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_HE_GARROTE);
-
                             me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
 
-                            // Cancel the normal events.
-                            events.CancelEvent(EVENT_HE_GARROTE);
-                            events.CancelEvent(EVENT_HE_GOUGE);
-                            events.CancelEvent(EVENT_HE_POISON_DAGGERS);
                             me->AddAura(SPELL_ROOT_GENERIC, me);
 
                             me->AddAura(SPELL_MARK_OF_ANGUISH_VISUAL, me);
 
-                            // Achiev
-                            if (Creature* rook = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ROOK_STONETOE) : ObjectGuid::Empty))
-                                rook->AI()->SetData(TYPE_GO_LONG_CLEAR, 1);
+                            me->SummonCreature(NPC_EMBODIED_ANGUISH, me->GetPosition(), TEMPSUMMON_MANUAL_DESPAWN);
 
-                            if (Creature* anguish = me->SummonCreature(NPC_EMBODIED_ANGUISH, me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(), 0.0f, TEMPSUMMON_CORPSE_DESPAWN, 1000ms))
-                                anguish->CastSpell(anguish, SPELL_MARK_OF_ANGUISH, false);
-
-                            scheduler
-                                .Schedule(Seconds(1), [this](TaskContext context)
+                            scheduler.Schedule(AnguishLifetime, [this](TaskContext)
                             {
-                                if (me->HasAura(SPELL_MARK_OF_ANGUISH_VISUAL) && !me->FindNearestCreature(NPC_EMBODIED_ANGUISH, 300.0f, true))
+                                summons.DespawnEntry(NPC_EMBODIED_ANGUISH);
+                                me->RemoveAurasDueToSpell(SPELL_ROOT_GENERIC);
+                                me->RemoveAurasDueToSpell(SPELL_MARK_OF_ANGUISH_VISUAL);
+                                CompleteProtectorMeasures(measuresState);
+                                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
+
+                                if (measuresState == MeasuresState::Finished)
                                 {
-                                    me->RemoveAurasDueToSpell(SPELL_ROOT_GENERIC);
-                                    me->RemoveAurasDueToSpell(SPELL_MARK_OF_ANGUISH_VISUAL);
-
-                                    if (instance)
-                                        instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHADOW_WEAKNESS);
-
-                                    me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
-
-                                    // Reschedule the normal events.
-                                    events.ScheduleEvent(EVENT_HE_GARROTE, 15000);
-                                    events.ScheduleEvent(EVENT_HE_GOUGE, 23000);
-
-                                    // On Normal difficulty needs reschedule.
-                                    events.ScheduleEvent(EVENT_HE_POISON_DAGGERS, 45000);
+                                    SetCombatMovement(true);
+                                    DoStartMovement(me->GetVictim());
                                 }
                                 else
-                                    context.Repeat(Seconds(1));
+                                    PlaceProtectorAtStation(*me);
                             });
                             break;
                     }
                 }
 
-                // He does not melee in Desperate Measures phases.
-                if (!me->HasAura(SPELL_MARK_OF_ANGUISH_VISUAL))
+                if (!IsMeasuresActive(measuresState) && !IsMeasuresPending(measuresState))
                     DoMeleeAttackIfReady();
 
                 EnterEvadeIfOutOfCombatArea(diff);
@@ -1071,11 +1579,11 @@ class boss_sun_tenderheart : public CreatureScript
                 SetCombatMovement(false);
             }
 
-            bool doneDesperateMeasuresPhase, doneDesperateMeasuresPhase2;
-            bool lotusScheduled;
+            MeasuresState measuresState = MeasuresState::FirstReady;
+            bool lotusScheduled = false;
             ObjectGuid shadowWordTargetGUID;
+            ObjectGuid closeShockTarget;
             bool hasEvade;
-            uint32 calamityPower;
 
             void Reset() override
             {
@@ -1083,14 +1591,15 @@ class boss_sun_tenderheart : public CreatureScript
                 summons.DespawnAll();
                 scheduler.CancelAll();
                 me->SetReactState(REACT_DEFENSIVE);
+                SetCombatMovement(false);
 
-                doneDesperateMeasuresPhase  = false;
-                doneDesperateMeasuresPhase2 = false;
-
+                measuresState = MeasuresState::FirstReady;
                 lotusScheduled = false;
+                me->SetStandState(UNIT_STAND_STATE_STAND);
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
                 hasEvade       = false;
                 shadowWordTargetGUID = ObjectGuid::Empty;
-                calamityPower        = 1;
+                closeShockTarget = ObjectGuid::Empty;
 
                 _Reset();
 
@@ -1106,13 +1615,14 @@ class boss_sun_tenderheart : public CreatureScript
                 shadowWordTargetGUID = guid;
             }
 
-            ObjectGuid GetGUID(int32 /*type*/) const override
+            ObjectGuid GetGUID(int32 type) const override
             {
-                return shadowWordTargetGUID;
+                return type == DATA_SUN_SHOCK_TARGET ? closeShockTarget : shadowWordTargetGUID;
             }
 
             void JustEngagedWith(Unit* /*who*/) override
             {
+                PlaceProtectorAtStation(*me);
                 me->SetReactState(REACT_AGGRESSIVE);
 
                 if (Creature* rookStonetoe = me->FindNearestCreature(NPC_ROOK_STONETOE, 300.0f, true))
@@ -1125,47 +1635,42 @@ class boss_sun_tenderheart : public CreatureScript
                 if (instance)
                     instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
 
-                events.ScheduleEvent(EVENT_SUN_SHA_SHEAR, 2000);
-                events.ScheduleEvent(EVENT_SUN_SHADOW_WORD_BANE, 15000);
-                events.ScheduleEvent(EVENT_SUN_CALAMITY, 31000);
-
+                events.ScheduleEvent(EVENT_SUN_CLOSE_SHOCK, SunShockCooldown);
                 _JustEngagedWith();
             }
 
-            void DamageTaken(Unit* /*attacker*/, uint32& damage) override
+            void DamageDealt(Unit* victim, uint32& damage, DamageEffectType damageType) override
             {
-                if (lotusScheduled)
+                if (victim && victim->ToPlayer() && damageType != NODAMAGE)
+                    damage = ScaleProtectorPressure(*me, *victim, SPELL_SUN_REACH, damage);
+            }
+
+            SpellMissInfo SpellHitResult(Unit* attacker, SpellInfo const* spell, Spell const* /*instance*/) override
+            {
+                return CheckProtectorSpellRange(*me, attacker, spell);
+            }
+
+            void DamageTaken(Unit* attacker, uint32& damage) override
+            {
+                Player* player = GetProtectorAttacker(attacker);
+                if (!player || !IsWithinProtectorRange(*me, *player))
                 {
                     damage = 0;
                     return;
                 }
 
-                if (damage >= me->GetHealth() && !lotusScheduled)
-                {
-                    damage = 0;
-                    me->SetHealth(1);
-                    me->InterruptNonMeleeSpells(true);
-                    Talk(TALK_SUN_BOND_OF_GOLDEN_LOTUS);
-                    Talk(TALK_SUN_BOND_OF_GOLDEN_LOTUS_ANN);
-                    DoCast(me, SPELL_BOND_OF_THE_GOLDEN_LOTUS);
-                    lotusScheduled = true;
-                    events.Reset();
+                bool const defeated = HandleProtectorDamage(*me, damage, events, EVENT_SUN_DESPERATE_MEASURES, measuresState, lotusScheduled);
+                if (IsMeasuresPending(measuresState))
+                    me->InterruptNonMeleeSpells(false, SPELL_CORRUPTION_SHOCK);
+                if (!defeated)
                     return;
-                }
 
-                // Schedule Desperate Measures phase entrance.
-                if (me->HealthBelowPct(67) && !doneDesperateMeasuresPhase || me->HealthBelowPct(34) && !doneDesperateMeasuresPhase2)
-                {
-                    if (me->HasUnitState(UNIT_STATE_CASTING) && me->GetCurrentSpell(CURRENT_GENERIC_SPELL) && me->GetCurrentSpell(CURRENT_GENERIC_SPELL)->m_spellInfo->Id == SPELL_CALAMITY)
-                        return;
-
-                    events.ScheduleEvent(EVENT_SUN_DESPERATE_MEASURES, 500);
-                    if (!doneDesperateMeasuresPhase)
-                        doneDesperateMeasuresPhase = true;
-                    else
-                        doneDesperateMeasuresPhase2 = true;
-                    return;
-                }
+                Talk(TALK_SUN_BOND_OF_GOLDEN_LOTUS_ANN);
+                Talk(TALK_SUN_BOND_OF_GOLDEN_LOTUS);
+                scheduler.CancelAll();
+                me->RemoveAllAreasTrigger();
+                if (instance)
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHADOW_WORD_BANE_HIT);
             }
 
             void JustSummoned(Creature* summon) override
@@ -1194,41 +1699,13 @@ class boss_sun_tenderheart : public CreatureScript
 
             uint32 GetData(uint32 type) const override
             {
-                switch (type)
-                {
-                    case TYPE_BOND_OF_LOTUS:
-                        return lotusScheduled ? 1 : 0;
-                    case TYPE_CALAMITY_OVERPOWER:
-                        return calamityPower;
-                }
+                if (type == TYPE_BOND_OF_LOTUS)
+                    return lotusScheduled ? 1 : 0;
+                if (type == DATA_PROTECTOR_MEASURES)
+                    return uint32(measuresState);
 
                 return 0;
             }
-
-            void SetData(uint32 type, uint32 data) override
-            {
-                if (type == TYPE_CALAMITY_OVERPOWER)
-                    calamityPower = data;
-            }
-
-            void CastInterrupted(SpellInfo const* spell) override
-            {
-                events.RescheduleEvent(EVENT_SUN_SHA_SHEAR, 6 * IN_MILLISECONDS);
-            }
-
-            void DoAction(int32 actionId) override
-            {
-                switch (actionId)
-                {
-                    case ACTION_HEALED_BY_BOND_OF_LOTUS:
-                        lotusScheduled = false;
-
-                        events.ScheduleEvent(EVENT_SUN_SHA_SHEAR, 2000);
-                        events.ScheduleEvent(EVENT_SUN_SHADOW_WORD_BANE, 15000);
-                        events.ScheduleEvent(EVENT_SUN_CALAMITY, 31000);
-                        break;
-                }
-            };
 
             void EnterEvadeMode(EvadeReason why = EVADE_REASON_OTHER) override
             {
@@ -1276,7 +1753,9 @@ class boss_sun_tenderheart : public CreatureScript
 
             void JustDied(Unit* killer) override
             {
-                _JustDied();
+                events.Reset();
+                summons.DespawnAll();
+                scheduler.CancelAll();
 
                 if (instance)
                 {
@@ -1291,7 +1770,7 @@ class boss_sun_tenderheart : public CreatureScript
             {
                 scheduler.Update(diff);
 
-                if (!UpdateVictim())
+                if (lotusScheduled || !UpdateVictim())
                     return;
 
                 events.Update(diff);
@@ -1303,89 +1782,55 @@ class boss_sun_tenderheart : public CreatureScript
                 {
                     switch (eventId)
                     {
-                        case EVENT_SUN_SHA_SHEAR:
-                            if (Unit* target = SelectTarget(SELECT_TARGET_RANDOM, 0, 100.0f, true))
-                                DoCast(target, SPELL_SHA_SHEAR);
-
-                            events.ScheduleEvent(EVENT_SUN_SHA_SHEAR, 3000);
-                            break;
-
-                        case EVENT_SUN_SHADOW_WORD_BANE:
-                            DoCast(me, SPELL_SHADOW_WORD_BANE);
-                            events.ScheduleEvent(EVENT_SUN_SHADOW_WORD_BANE, IsHeroic() ? urand(13000, 20000) : urand(18000, 25000));
-                            break;
-
-                        case EVENT_SUN_CALAMITY:
-                            Talk(TALK_SUN_CALAMITY);
-                            Talk(TALK_SUN_ANNOUNCE_CALAMITY);
-
-                            // Not use this spell during any Measures phase
-                            if (isAnyMeasuresPhase())
-                            {
-                                events.RescheduleEvent(EVENT_SUN_CALAMITY, 2 * IN_MILLISECONDS);
-                                break;
-                            }
-
-                            // Remove Shadow Word : Bane effect from players.
-                            if (instance)
-                                instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHADOW_WORD_BANE_HIT);
-
-                            DoCast(me, SPELL_CALAMITY);
-                            events.ScheduleEvent(EVENT_SUN_CALAMITY, 40 * IN_MILLISECONDS);
+                        case EVENT_SUN_CLOSE_SHOCK:
+                            if (!HasProtectorMeasures(*me, true))
+                                if (Player* target = FindPlayerInProtectorRange(*me))
+                                {
+                                    closeShockTarget = target->GetGUID();
+                                    me->TextEmote("Interrupt Sun's Corruption Shock!", target, true);
+                                    DoCast(me, SPELL_CORRUPTION_SHOCK);
+                                    events.ScheduleEvent(EVENT_SUN_CLOSE_SHOCK, SunShockCooldown);
+                                    break;
+                                }
+                            events.ScheduleEvent(EVENT_SUN_CLOSE_SHOCK, LocalAttackRetry);
                             break;
 
                         case EVENT_SUN_DESPERATE_MEASURES:
                         {
+                            if (!StartProtectorMeasures(*me, events, EVENT_SUN_DESPERATE_MEASURES, measuresState))
+                                break;
+
                             Talk(TALK_SUN_DESPERATE_ANN);
 
-                            me->RemoveAurasDueToSpell(SPELL_CALAMITY_OVERPOWER);
-                            calamityPower = 1;
                             me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
 
-                            // Cancel the normal events.
-                            events.CancelEvent(EVENT_SUN_SHA_SHEAR);
-                            events.CancelEvent(EVENT_SUN_SHADOW_WORD_BANE);
-
-                            // On Normal difficulty Calamity is not cast during this phase.
-                            events.CancelEvent(EVENT_SUN_CALAMITY);
+                            // Both meditation phases use the open center of the arena.
+                            RelocateProtector(*me, fallenProtectorsCenterPos);
                             me->AddAura(SPELL_ROOT_GENERIC, me);
-
-                            if (!IsHeroic())
-                            {
-                                // Remove He`s poisons while it casting
-                                if (Creature* he = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_HE_SOFTFOOT) : ObjectGuid::Empty))
-                                {
-                                    he->RemoveAurasDueToSpell(SPELL_INSTANT_POISON);
-                                    he->RemoveAurasDueToSpell(SPELL_NOXIOUS_POISON);
-                                }
-                            }
 
                             me->AddAura(SPELL_DARK_MEDITATION_VISUAL, me);
 
                             DoCast(me, SPELL_DARK_MEDITATION, true);
 
-                            float sOri = urand(0.0f, 2 * M_PI);
-                            float x, y;
-                            GetPositionWithDistInOrientation(me, 26.5f, sOri, x, y);
-
-                            // Despair
-                            if (Creature* despair = me->SummonCreature(NPC_EMBODIED_DESPAIR, fallenProtectorsCenterPos.GetPositionX() + frand(-2.0f, 2.0f), fallenProtectorsCenterPos.GetPositionY() + frand(-2.0f, 2.0f), 450.5f, 0.0f, TEMPSUMMON_CORPSE_DESPAWN, 1000ms))
-                                despair->GetMotionMaster()->MoveJump(x, y, 418.1f, 15.0f, 15.0f, EVENT_JUMP);
-
-                            // Desperation always in inverse side
-                            GetPositionWithDistInOrientation(me, 26.5f, Position::NormalizeOrientation(sOri - M_PI), x, y);
-
-                            if (Creature* despair = me->SummonCreature(NPC_EMBODIED_DESPERATION, fallenProtectorsCenterPos.GetPositionX() + frand(-2.0f, 2.0f), fallenProtectorsCenterPos.GetPositionY() + frand(-2.0f, 2.0f), 450.5f, 0.0f, TEMPSUMMON_CORPSE_DESPAWN, 1000ms))
-                                despair->GetMotionMaster()->MoveJump(x, y, 418.1f, 15.0f, 15.0f, EVENT_JUMP);
+                            for (uint32 entry : { NPC_EMBODIED_DESPAIR, NPC_EMBODIED_DESPERATION })
+                            {
+                                float const direction = entry == NPC_EMBODIED_DESPAIR ? 1.0f : -1.0f;
+                                Position const landing = { me->GetPositionX() + 7.0f * direction, me->GetPositionY(), me->GetPositionZ(), me->GetOrientation() };
+                                if (Creature* spirit = me->SummonCreature(entry, landing.GetPositionX(), landing.GetPositionY(),
+                                    landing.GetPositionZ() + 10.0f, landing.GetOrientation(), TEMPSUMMON_CORPSE_DESPAWN))
+                                    spirit->GetMotionMaster()->MoveJump(landing.GetPositionX(), landing.GetPositionY(), landing.GetPositionZ(),
+                                        15.0f, 15.0f, EVENT_JUMP);
+                            }
 
                             scheduler
                                 .Schedule(Seconds(1), [this](TaskContext context)
                             {
-                                if (!me->FindNearestCreature(NPC_EMBODIED_DESPAIR, 300.0f, true) && !me->FindNearestCreature(NPC_EMBODIED_DESPERATION, 300.0f, true) && me->HasAura(SPELL_DARK_MEDITATION_VISUAL))
+                                if (!me->FindNearestCreature(NPC_EMBODIED_DESPAIR, 300.0f, true) && !me->FindNearestCreature(NPC_EMBODIED_DESPERATION, 300.0f, true))
                                 {
                                     me->RemoveAurasDueToSpell(SPELL_ROOT_GENERIC);
 
                                     me->RemoveAurasDueToSpell(SPELL_DARK_MEDITATION_VISUAL);
+                                    CompleteProtectorMeasures(measuresState);
                                     me->RemoveAurasDueToSpell(SPELL_DARK_MEDITATION);
                                     me->RemoveAllAreasTrigger();
 
@@ -1395,12 +1840,13 @@ class boss_sun_tenderheart : public CreatureScript
 
                                     me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_NON_ATTACKABLE);
 
-                                    // Reschedule the normal events.
-                                    events.ScheduleEvent(EVENT_SUN_SHA_SHEAR, 2000);
-                                    events.ScheduleEvent(EVENT_SUN_SHADOW_WORD_BANE, 15000);
-
-                                    // On Normal difficulty Calamity needs reschedule.
-                                    events.ScheduleEvent(EVENT_SUN_CALAMITY, 31000);
+                                    if (measuresState == MeasuresState::Finished)
+                                    {
+                                        SetCombatMovement(true);
+                                        DoStartMovement(me->GetVictim());
+                                    }
+                                    else
+                                        PlaceProtectorAtStation(*me);
                                 }
                                 else
                                     context.Repeat(Seconds(1));
@@ -1410,26 +1856,10 @@ class boss_sun_tenderheart : public CreatureScript
                     }
                 }
 
-                // No melee, no tank needed.
+                if (!IsMeasuresActive(measuresState) && !IsMeasuresPending(measuresState))
+                    DoMeleeAttackIfReady();
             }
 
-            private:
-                bool isAnyMeasuresPhase()
-                {
-                    // Doesn`t matter in HC
-                    if (IsHeroic())
-                        return false;
-
-                    if (Creature* he = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_HE_SOFTFOOT) : ObjectGuid::Empty))
-                        if (he->HasAura(SPELL_MARK_OF_ANGUISH_VISUAL))
-                            return true;
-
-                    if (Creature* rook = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_ROOK_STONETOE) : ObjectGuid::Empty))
-                        if (rook->HasAura(SPELL_MISSERY_SORROW_GLOOM))
-                            return true;
-
-                    return false;
-                }
         };
 
         CreatureAI* GetAI(Creature* creature) const override
@@ -1438,83 +1868,134 @@ class boss_sun_tenderheart : public CreatureScript
         }
 };
 
-// Embodied Misery 71476.
-struct npc_embodied_misery : public ScriptedAI
+struct npc_rook_measures_spirit : public ScriptedAI
 {
-    npc_embodied_misery(Creature* creature) : ScriptedAI(creature) { }
+    npc_rook_measures_spirit(Creature* creature, uint32 firstEvent, Milliseconds firstDelay)
+        : ScriptedAI(creature), firstEvent(firstEvent), firstDelay(firstDelay) { }
 
-    TaskScheduler scheduler;
-    EventMap events;
-    uint32 summonerEntry;
-    uint32 triggerData;
+    void Reset() override
+    {
+        scheduler.CancelAll();
+        events.Reset();
+        me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
+
+        if (activated)
+        {
+            events.ScheduleEvent(firstEvent, firstDelay);
+            return;
+        }
+
+            me->SetReactState(REACT_PASSIVE);
+            me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
+        if (combatSpirit)
+            WaitForLanding();
+    }
 
     void IsSummonedBy(Unit* summoner) override
     {
-        summonerEntry = summoner->GetEntry();
-    }
-
-    void Reset() override 
-    {
-        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
-        me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
-        events.Reset();
-        triggerData = 0;
-
-        // On Heroic they share health.
-        scheduler
-            .Schedule(Seconds(1), [this](TaskContext context)
+        if (summoner->GetEntry() != NPC_ROOK_STONETOE)
         {
-            if (summonerEntry == NPC_ROOK_STONETOE)
-                DoCast(me, SPELL_SHARED_TORMENT);
-            else
-            {
-                triggerData = 1;
-                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
-            }
-        });
+            me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
+            return;
+        }
+
+        auto const landing = invRookDespairType.find(me->GetEntry());
+        if (landing == invRookDespairType.end())
+            return;
+
+        combatSpirit = true;
+        me->SetHomePosition(landing->second);
+        WaitForLanding();
     }
 
     uint32 GetData(uint32 type) const override
     {
-        if (type == TYPE_EMBODIED_TRIGGER)
-            return triggerData;
-
-        return 0;
+        return type == TYPE_EMBODIED_TRIGGER && !combatSpirit;
     }
 
     void JustEngagedWith(Unit* /*who*/) override { }
 
-    void MovementInform(uint32 type, uint32 pointId) override
+    void JustDied(Unit* /*killer*/) override
     {
-        if (pointId == EVENT_JUMP)
+        RemoveEncounterFrame();
+    }
+
+    void Unsummoned() override
+    {
+        RemoveEncounterFrame();
+    }
+
+protected:
+    TaskScheduler scheduler;
+    EventMap events;
+
+private:
+    static constexpr Milliseconds LandingCheckInterval = 200ms;
+    static constexpr Milliseconds LandingTimeout = 3s;
+    static constexpr float LandingTolerance = 1.0f;
+
+    uint32 const firstEvent;
+    Milliseconds const firstDelay;
+    bool combatSpirit = false;
+    bool activated = false;
+    bool hasEncounterFrame = false;
+
+    void WaitForLanding()
+    {
+        if (IsHeroic())
+            scheduler.Schedule(Seconds(1), [this](TaskContext) { DoCast(me, SPELL_SHARED_TORMENT); });
+
+        // Check position independently of the jump's movement callback.
+        scheduler.Schedule(LandingCheckInterval, [this](TaskContext context)
         {
-            me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
-
-            for (auto&& itr:me->GetInstanceScript()->instance->GetPlayers())
+            Position const& landing = me->GetHomePosition();
+            if (me->GetExactDist(landing) > LandingTolerance)
             {
-                if (Player* player = itr.GetSource())
+                if (LandingCheckInterval * (context.GetRepeatCounter() + 1) < LandingTimeout)
                 {
-                    if (player->IsGameMaster())
-                        continue;
-
-                    if (player->IsAlive())
-                    {
-                        me->SetInCombatState(player);
-                        player->SetInCombatWith(me);
-                        me->GetThreatManager().AddThreat(player, 0.0f);
-                    }
+                    context.Repeat(LandingCheckInterval);
+                    return;
                 }
+
+                me->GetMotionMaster()->Clear();
+                RelocateProtector(*me, landing);
             }
 
-            if (me->GetInstanceScript())
-                me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
+            activated = true;
+            me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC |
+                UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE);
+            me->SetVisible(true);
 
-            events.ScheduleEvent(EVENT_DEFILED_GROUND, 8 * IN_MILLISECONDS);
-
-            if (Creature* sun = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_SUN_TENDERHEART) : ObjectGuid::Empty))
+            if (Creature* sun = GetProtector(*me, NPC_SUN_TENDERHEART))
                 me->SetFacingTo(me->GetAngle(sun));
-        }
+
+            me->SetReactState(REACT_AGGRESSIVE);
+            DoZoneInCombat(me, 100.0f);
+            events.ScheduleEvent(firstEvent, firstDelay);
+            if (InstanceScript* instance = me->GetInstanceScript())
+            {
+                instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
+                hasEncounterFrame = true;
+            }
+        });
     }
+
+    void RemoveEncounterFrame()
+    {
+        if (hasEncounterFrame)
+            if (InstanceScript* instance = me->GetInstanceScript())
+            {
+                instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
+                hasEncounterFrame = false;
+            }
+    }
+};
+
+// Embodied Misery 71476.
+struct npc_embodied_misery : public npc_rook_measures_spirit
+{
+    npc_embodied_misery(Creature* creature)
+        : npc_rook_measures_spirit(creature, EVENT_DEFILED_GROUND, 8s) { }
 
     void UpdateAI(uint32 diff) override
     {
@@ -1548,82 +2029,32 @@ struct npc_embodied_misery : public ScriptedAI
 };
 
 // Embodied Sorrow 71481.
-struct npc_embodied_sorrow : public ScriptedAI
+struct npc_embodied_sorrow : public npc_rook_measures_spirit
 {
-    npc_embodied_sorrow(Creature* creature) : ScriptedAI(creature) { }
-
-    TaskScheduler scheduler;
-    EventMap events;
-    uint32 summonerEntry;
-    uint32 triggerData;
-
-    void IsSummonedBy(Unit* summoner) override
+    npc_embodied_sorrow(Creature* creature)
+        : npc_rook_measures_spirit(creature, EVENT_INFERNO_STRIKE, 3s)
     {
-        summonerEntry = summoner->GetEntry();
-    }
-
-    void Reset() override 
-    {
-        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
         SetCombatMovement(false);
-        me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
-        events.Reset();
-        triggerData = 0;
+    }
 
-        // On Heroic they share health.
-        scheduler
-            .Schedule(Seconds(1), [this](TaskContext context)
+    void StartInfernoStrike(Unit& target)
+    {
+        Creature* marker = me->SummonTrigger(target.GetPositionX(), target.GetPositionY(), target.GetPositionZ(),
+            target.GetOrientation(), 2500);
+        if (!marker)
+            return;
+
+        if (SpellInfo const* strike = sSpellMgr->GetSpellInfo(SPELL_INFERNO_STRIKE, me->GetMap()->GetDifficulty()))
+            if (strike->SpellVisual[0])
+                me->SendPlaySpellVisual(strike->SpellVisual[0], marker->GetGUID(), 1.0f);
+        me->TextEmote("Inferno Strike is about to hit the marked ground!", nullptr, true);
+
+        ObjectGuid const markerGuid = marker->GetGUID();
+        scheduler.Schedule(InfernoWarningDelay, [this, markerGuid](TaskContext)
         {
-            if (summonerEntry == NPC_ROOK_STONETOE)
-                DoCast(me, SPELL_SHARED_TORMENT);
-            else
-            {
-                triggerData = 1;
-                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
-            }
+            if (Creature* strikeTarget = ObjectAccessor::GetCreature(*me, markerGuid))
+                DoCast(strikeTarget, SPELL_INFERNO_STRIKE, true);
         });
-    }
-
-    uint32 GetData(uint32 type) const override
-    {
-        if (type == TYPE_EMBODIED_TRIGGER)
-            return triggerData;
-
-        return 0;
-    }
-
-    void JustEngagedWith(Unit* /*who*/) override { }
-
-    void MovementInform(uint32 type, uint32 pointId) override
-    {
-        if (pointId == EVENT_JUMP)
-        {
-            me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
-
-            for (auto&& itr : me->GetInstanceScript()->instance->GetPlayers())
-            {
-                if (Player* player = itr.GetSource())
-                {
-                    if (player->IsGameMaster())
-                        continue;
-
-                    if (player->IsAlive())
-                    {
-                        me->SetInCombatState(player);
-                        player->SetInCombatWith(me);
-                        me->GetThreatManager().AddThreat(player, 0.0f);
-                    }
-                }
-            }
-
-            if (me->GetInstanceScript())
-                me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
-
-            events.ScheduleEvent(EVENT_INFERNO_STRIKE, 6 * IN_MILLISECONDS);
-
-            if (Creature* sun = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_SUN_TENDERHEART) : ObjectGuid::Empty))
-                me->SetFacingTo(me->GetAngle(sun));
-        }
     }
 
     void UpdateAI(uint32 diff) override
@@ -1643,10 +2074,8 @@ struct npc_embodied_sorrow : public ScriptedAI
             switch (eventId)
             {
                 case EVENT_INFERNO_STRIKE:
-                    if (Unit* target = SelectTarget(SELECT_TARGET_RANDOM, 0, CasterSpecTargetSelector()))
-                        DoCast(target, SPELL_INFERNO_STRIKE);
-                    else if (Unit* target = SelectTarget(SELECT_TARGET_RANDOM, 0, 100.0f, true))
-                        DoCast(target, SPELL_INFERNO_STRIKE);
+                    if (Unit* target = SelectTarget(SELECT_TARGET_RANDOM, 0, 100.0f, true))
+                        StartInfernoStrike(*target);
 
                     events.ScheduleEvent(EVENT_INFERNO_STRIKE, 9500);
                     break;
@@ -1658,82 +2087,10 @@ struct npc_embodied_sorrow : public ScriptedAI
 };
 
 // Embodied Gloom 71477.
-struct npc_embodied_gloom : public ScriptedAI
+struct npc_embodied_gloom : public npc_rook_measures_spirit
 {
-    npc_embodied_gloom(Creature* creature) : ScriptedAI(creature) { }
-
-    TaskScheduler scheduler;
-    EventMap events;
-    uint32 summonerEntry;
-    uint32 triggerData;
-
-    void IsSummonedBy(Unit* summoner) override
-    {
-        summonerEntry = summoner->GetEntry();
-    }
-
-    void Reset() override 
-    {
-        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
-        me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
-        events.Reset();
-        triggerData = 0;
-
-        // On Heroic they share health.
-        scheduler
-            .Schedule(Seconds(1), [this](TaskContext context)
-        {
-            if (summonerEntry == NPC_ROOK_STONETOE)
-                DoCast(me, SPELL_SHARED_TORMENT);
-            else
-            {
-                triggerData = 1;
-                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
-            }
-        });
-    }
-
-    uint32 GetData(uint32 type) const override
-    {
-        if (type == TYPE_EMBODIED_TRIGGER)
-            return triggerData;
-
-        return 0;
-    }
-
-    void JustEngagedWith(Unit* /*who*/) override { }
-
-    void MovementInform(uint32 type, uint32 pointId) override
-    {
-        if (pointId == EVENT_JUMP)
-        {
-            me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_IMMUNE_TO_PC);
-
-            for (auto&& itr : me->GetInstanceScript()->instance->GetPlayers())
-            {
-                if (Player* player = itr.GetSource())
-                {
-                    if (player->IsGameMaster())
-                        continue;
-
-                    if (player->IsAlive())
-                    {
-                        me->SetInCombatState(player);
-                        player->SetInCombatWith(me);
-                        me->GetThreatManager().AddThreat(player, 0.0f);
-                    }
-                }
-            }
-
-            if (me->GetInstanceScript())
-                me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
-
-            events.ScheduleEvent(EVENT_CORRUPTION_SHOCK_CHAIN, 1.5 * IN_MILLISECONDS);
-
-            if (Creature* sun = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_SUN_TENDERHEART) : ObjectGuid::Empty))
-                me->SetFacingTo(me->GetAngle(sun));
-        }
-    }
+    npc_embodied_gloom(Creature* creature)
+        : npc_rook_measures_spirit(creature, EVENT_CORRUPTION_SHOCK_CHAIN, 1500ms) { }
 
     void AttackStart(Unit* target) override
     {
@@ -1804,286 +2161,261 @@ struct npc_embodied_anguish : public ScriptedAI
 {
     npc_embodied_anguish(Creature* creature) : ScriptedAI(creature) { }
 
-    TaskScheduler scheduler;
-    ObjectGuid markTargetGUID;
-
     void Reset() override
     {
-        me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_TAUNT, true);
+        me->SetReactState(REACT_PASSIVE);
+        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC);
+        me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_DISABLE_MOVE);
         me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_ATTACK_ME, true);
+        me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_TAUNT, true);
+        me->SetWalk(false);
+        me->SetSpeed(MOVE_RUN, AnguishRunSpeed);
     }
 
-    void JustEngagedWith(Unit* /*who*/) override
+    void IsSummonedBy(Unit* summoner) override
     {
-        DoCast(me, SPELL_SHADOW_WEAKNESS_AURA);
-
-        if (me->GetInstanceScript())
-            me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
-    }
-
-    void SetGUID(ObjectGuid guid, int32 /*type*/) override
-    {
-        markTargetGUID = guid;
-    }
-
-    ObjectGuid GetGUID(int32 /*type*/) const override
-    {
-        return markTargetGUID;
-    }
-
-    void DamageDealt(Unit* victim, uint32& /*damage*/, DamageEffectType damageType) override
-    {
-        // Add a stack of Shadow Weakness to the victim on melee attack.
-        if (damageType == DIRECT_DAMAGE)
-            me->AddAura(SPELL_SHADOW_WEAKNESS, victim);
-    }
-
-    void DoAction(int32 actionId) override
-    {
-        if (actionId == ACTION_NEW_MARK)
-        {
-            if (Unit* oldTarget = ObjectAccessor::GetUnit(*me, markTargetGUID))
-                oldTarget->RemoveAurasDueToSpell(SPELL_MARK_OF_ANGUISH_MAIN);
-
-            me->InterruptNonMeleeSpells(true, SPELL_MARK_OF_ANGUISH_MAIN);
-            DoCast(me, SPELL_SHADOW_WEAKNESS_TRANSFER, true);
-
-            scheduler
-                .Schedule(Milliseconds(500), [this](TaskContext context)
-            {
-                DoCast(me, SPELL_MARK_OF_ANGUISH, true);
-            });
-        }
-    }
-
-    void JustDied(Unit* killer) override
-    {
-        if (me->GetInstanceScript())
-        {
-            me->GetInstanceScript()->DoRemoveAurasDueToSpellOnPlayers(SPELL_MARK_OF_ANGUISH_MAIN);
-            me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
-        }
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        scheduler.Update(diff);
-
-        if (!UpdateVictimWithGaze() || me->HasUnitState(UNIT_STATE_CASTING))
+        if (summoner->GetEntry() != NPC_HE_SOFTFOOT)
             return;
 
-        DoMeleeAttackIfReady();
-    }
-};
-
-// Embodied Despair 71474.
-struct npc_embodied_despair : public ScriptedAI
-{
-    npc_embodied_despair(Creature* creature) : ScriptedAI(creature), summons(me)
-    {
-        SetCombatMovement(false);
+        startedAt = getMSTime();
+        active = true;
+        me->TextEmote("Embodied Anguish is about to give chase. Run!", nullptr, true);
+        if (InstanceScript* instance = me->GetInstanceScript())
+            instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
     }
 
-    SummonList summons;
-    EventMap events;
-
-    void Reset() override 
+    void DamageTaken(Unit* /*attacker*/, uint32& damage) override
     {
-        me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
-        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_DISABLE_MOVE);
-        events.Reset();
+        damage = 0;
     }
 
-    void MovementInform(uint32 type, uint32 pointId) override
+    void AttackStart(Unit* /*target*/) override { }
+
+    void JustDied(Unit* /*killer*/) override { EndPursuit(); }
+    void Unsummoned() override { EndPursuit(); }
+
+    void UpdateAI(uint32 /*diff*/) override
     {
-        if (pointId == EVENT_JUMP)
-        {
-            events.ScheduleEvent(EVENT_MANIFEST_DESPAIR, 0.5 * IN_MILLISECONDS);
-            me->SummonCreature(NPC_DESPAIR_SPAWN, *me, TEMPSUMMON_MANUAL_DESPAWN);
-
-            if (Creature* sun = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_SUN_TENDERHEART) : ObjectGuid::Empty))
-                me->SetFacingTo(me->GetAngle(sun));
-
-            if (me->GetInstanceScript())
-                me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
-        }
-    }
-
-    void JustSummoned(Creature* summon) override
-    {
-        summons.Summon(summon);
-        summon->SetInCombatWithZone();
-    }
-
-    void JustDied(Unit* killer) override
-    {
-        summons.DespawnAll();
-
-        if (me->GetInstanceScript())
-            me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        events.Update(diff);
-
-        if (me->HasUnitState(UNIT_STATE_CASTING))
+        if (!active)
             return;
 
-        while (uint32 eventId = events.ExecuteEvent())
-        {
-            switch (eventId)
-            {
-                case EVENT_MANIFEST_DESPAIR:
-                    DoCast(me, SPELL_MANIFEST_DESPAIR);
-                    events.ScheduleEvent(EVENT_MANIFEST_DESPAIR, urand(5000, 7000));
-                    break;
+        Milliseconds const elapsed(getMSTimeDiff(startedAt, getMSTime()));
+        if (elapsed < AnguishWarning || elapsed >= AnguishLifetime)
+            return;
 
-                default: break;
+        Player* target = ObjectAccessor::GetPlayer(*me, targetGuid);
+        if (!target || !target->IsAlive() || target->IsGameMaster() || !me->InSamePhase(target))
+        {
+            target = FindPursuitTarget();
+            if (!target)
+            {
+                me->AttackStop();
+                me->GetMotionMaster()->MoveIdle();
+                return;
             }
+
+            targetGuid = target->GetGUID();
+            me->TextEmote("Embodied Anguish pursues its prey!", target, true);
         }
 
-        // No melee.
+        if (me->GetVictim() != target)
+        {
+            if (me->Attack(target, false))
+                me->GetMotionMaster()->MoveChase(target);
+        }
+        else if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+            me->GetMotionMaster()->MoveChase(target);
+
+        if (me->IsWithinMeleeRange(target) && me->IsWithinLOSInMap(target))
+        {
+            me->HandleEmoteCommand(EMOTE_ONESHOT_ATTACK2HTIGHT);
+            me->Kill(target, true, sSpellMgr->GetSpellInfo(SPELL_MARK_OF_ANGUISH_DAMAGE));
+        }
+    }
+
+private:
+    uint32 startedAt = 0;
+    bool active = false;
+    ObjectGuid targetGuid;
+
+    Player* FindPursuitTarget() const
+    {
+        Player* nearest = nullptr;
+        float nearestDistance = AnguishTargetRange;
+        for (auto const& reference : me->GetMap()->GetPlayers())
+            if (Player* player = reference.GetSource())
+                if (IsFormationPlayer(*me, *player))
+                {
+                    float const distance = me->GetExactDist(player);
+                    if (distance < nearestDistance)
+                    {
+                        nearest = player;
+                        nearestDistance = distance;
+                    }
+                }
+
+        return nearest;
+    }
+
+    void EndPursuit()
+    {
+        if (!active)
+            return;
+
+        active = false;
+        if (InstanceScript* instance = me->GetInstanceScript())
+            instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
     }
 };
 
-// Embodied Desperation 71482.
-struct npc_embodied_desperation : public ScriptedAI
+// Embodied Despair and Desperation.
+struct npc_meditation_spirit : public ScriptedAI
 {
-    npc_embodied_desperation(Creature* creature) : ScriptedAI(creature), summons(me)
+    npc_meditation_spirit(Creature* creature, uint32 spawnEntry)
+        : ScriptedAI(creature), summons(me), spawnEntry(spawnEntry)
     {
         SetCombatMovement(false);
     }
 
     SummonList summons;
-    EventMap events;
+    uint32 const spawnEntry;
 
     void Reset() override
     {
+        summons.DespawnAll();
         me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
-        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_DISABLE_MOVE);
-        events.Reset();
+        me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_DISABLE_MOVE | UNIT_FLAG_NON_ATTACKABLE);
     }
 
-    void MovementInform(uint32 type, uint32 pointId) override
+    void MovementInform(uint32 /*type*/, uint32 pointId) override
     {
-        if (pointId == EVENT_JUMP)
+        if (pointId != EVENT_JUMP)
+            return;
+
+        me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
+        if (InstanceScript* instance = me->GetInstanceScript())
+            instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
+
+        Creature* sun = GetProtector(*me, NPC_SUN_TENDERHEART);
+        if (!sun)
+            return;
+
+        float const side = spawnEntry == NPC_DESPAIR_SPAWN ? 1.0f : -1.0f;
+        for (int32 column = 0; column < MeditationSpawnsPerSpirit; ++column)
         {
-            events.ScheduleEvent(EVENT_MANIFEST_DESPERATION, 0.5 * IN_MILLISECONDS);
-            me->SummonCreature(NPC_DESPERATION_SPAWN, *me, TEMPSUMMON_MANUAL_DESPAWN);
-
-            if (Creature* sun = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(NPC_SUN_TENDERHEART) : ObjectGuid::Empty))
-                me->SetFacingTo(me->GetAngle(sun));
-
-            if (me->GetInstanceScript())
-                me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
+            float const offset = float(column - MeditationSpawnsPerSpirit / 2) * 2.0f;
+            if (Creature* spawn = me->SummonCreature(spawnEntry, me->GetPositionX(), me->GetPositionY() + offset,
+                me->GetPositionZ(), me->GetOrientation(), TEMPSUMMON_CORPSE_DESPAWN))
+                spawn->GetMotionMaster()->MovePoint(POINT_MEDITATION_SPAWN, sun->GetPositionX() + 2.0f * side,
+                    sun->GetPositionY() + offset, sun->GetPositionZ(), false);
         }
     }
 
     void JustSummoned(Creature* summon) override
     {
         summons.Summon(summon);
-        summon->SetInCombatWithZone();
     }
 
-    void JustDied(Unit* killer) override
+    void JustDied(Unit* /*killer*/) override
     {
         summons.DespawnAll();
-
-        if (me->GetInstanceScript())
-            me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
+        if (InstanceScript* instance = me->GetInstanceScript())
+            instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
     }
 
-    void UpdateAI(uint32 diff) override
+    void Unsummoned() override
     {
-        events.Update(diff);
+        summons.DespawnAll();
+        if (me->IsAlive())
+            if (InstanceScript* instance = me->GetInstanceScript())
+                instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
+    }
 
-        if (me->HasUnitState(UNIT_STATE_CASTING))
+    void UpdateAI(uint32 /*diff*/) override { }
+};
+
+struct npc_embodied_despair : public npc_meditation_spirit
+{
+    npc_embodied_despair(Creature* creature) : npc_meditation_spirit(creature, NPC_DESPAIR_SPAWN) { }
+};
+
+struct npc_embodied_desperation : public npc_meditation_spirit
+{
+    npc_embodied_desperation(Creature* creature) : npc_meditation_spirit(creature, NPC_DESPERATION_SPAWN) { }
+};
+
+struct npc_meditation_spawn : public ScriptedAI
+{
+    npc_meditation_spawn(Creature* creature) : ScriptedAI(creature) { SetCombatMovement(false); }
+
+    ObjectGuid summonerGuid;
+
+    void IsSummonedBy(Unit* summoner) override
+    {
+        summonerGuid = summoner->GetGUID();
+        me->SetReactState(REACT_PASSIVE);
+    }
+
+    void MovementInform(uint32 type, uint32 pointId) override
+    {
+        if (type != POINT_MOTION_TYPE || pointId != POINT_MEDITATION_SPAWN)
             return;
 
-        while (uint32 eventId = events.ExecuteEvent())
-        {
-            switch (eventId)
+        me->SetReactState(REACT_AGGRESSIVE);
+        DoZoneInCombat();
+    }
+
+    void DamageTaken(Unit* attacker, uint32& damage) override
+    {
+        if (Creature* spirit = ObjectAccessor::GetCreature(*me, summonerGuid))
+            if (attacker && spirit->IsAlive())
             {
-                case EVENT_MANIFEST_DESPERATION:
-                    DoCast(me, SPELL_MANIFEST_DESPERATION);
-                    events.ScheduleEvent(EVENT_MANIFEST_DESPERATION, urand(5000, 7000));
-                    break;
-                
-                default: break;
+                // Each of the three spawns can take off a third of its parent's full health.
+                uint32 const spawnHealth = me->GetMaxHealth();
+                uint32 const damageTaken = std::min<uint32>(damage, me->GetHealth());
+                uint32 const priorDamage = spawnHealth - me->GetHealth();
+                uint64 const share = (uint64(spirit->GetMaxHealth()) + MeditationSpawnsPerSpirit - 1) / MeditationSpawnsPerSpirit;
+                uint32 const mirroredDamage = uint32((priorDamage + damageTaken) * share / spawnHealth - priorDamage * share / spawnHealth);
+                if (mirroredDamage < spirit->GetHealth())
+                {
+                    spirit->ModifyHealth(-int32(mirroredDamage));
+                    return;
+                }
+
+                Player* owner = attacker->GetCharmerOrOwnerPlayerOrPlayerItself();
+                ObjectGuid const attackerGuid = owner ? owner->GetGUID() : attacker->GetGUID();
+                spirit->AddDelayedEvent(1, [spirit, attackerGuid]()
+                {
+                    if (!spirit->IsAlive())
+                        return;
+
+                    Unit* killer = ObjectAccessor::GetUnit(*spirit, attackerGuid);
+                    (killer ? killer : spirit)->Kill(spirit, false);
+                });
             }
-        }
-
-        // No melee.
-    }
-};
-
-// Despair Spawn 71712.
-struct npc_despair_spawn : public ScriptedAI
-{
-    npc_despair_spawn(Creature* creature) : ScriptedAI(creature) { }
-
-    ObjectGuid summonerGUID;
-
-    void IsSummonedBy(Unit* summoner) override
-    {
-        summonerGUID = summoner->GetGUID();
     }
 
-    void DamageTaken(Unit* /*attacker*/, uint32& damage) override
+    void UpdateAI(uint32 /*diff*/) override
     {
-        if (Creature* despair = ObjectAccessor::GetCreature(*me, summonerGUID))
-            if (damage < despair->GetHealth())
-                despair->ModifyHealth(-int32(damage));
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        if (!UpdateVictim() || me->HasUnitState(UNIT_STATE_CASTING))
-            return;
-
-        DoMeleeAttackIfReady();
-    }
-};
-
-// Desperation Spawn 71993.
-struct npc_desperation_spawn : public ScriptedAI
-{
-    npc_desperation_spawn(Creature* creature) : ScriptedAI(creature) { }
-
-    ObjectGuid summonerGUID;
-
-    void IsSummonedBy(Unit* summoner) override
-    {
-        summonerGUID = summoner->GetGUID();
-    }
-
-    void DamageTaken(Unit* /*attacker*/, uint32& damage) override
-    {
-        if (Creature* desperation = ObjectAccessor::GetCreature(*me, summonerGUID))
-            if (damage < desperation->GetHealth())
-                desperation->ModifyHealth(-int32(damage));
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        if (!UpdateVictim() || me->HasUnitState(UNIT_STATE_CASTING))
-            return;
-
-        DoMeleeAttackIfReady();
+        if (UpdateVictim())
+            DoMeleeAttackIfReady();
     }
 };
 
 // Golden Lotus Trigger 71711, 71684, 71686
 struct npc_golden_lotus_trigger : public ScriptedAI
 {
-    npc_golden_lotus_trigger(Creature* creature) : ScriptedAI(creature) { }
+    npc_golden_lotus_trigger(Creature* creature) : ScriptedAI(creature), summons(me) { }
 
     TaskScheduler scheduler;
+    SummonList summons;
 
     void Reset() override
     {
+        scheduler.CancelAll();
+        summons.DespawnAll();
         me->SetDisplayFromModel(1);
+        me->SetVisible(false);
 
         scheduler
             .Schedule(Milliseconds(2500), [this](TaskContext context)
@@ -2111,6 +2443,18 @@ struct npc_golden_lotus_trigger : public ScriptedAI
                 init.Launch();
             }
         });
+    }
+
+    void JustSummoned(Creature* spirit) override
+    {
+        summons.Summon(spirit);
+        spirit->SetVisible(false);
+        spirit->SetReactState(REACT_PASSIVE);
+    }
+
+    void SummonedCreatureDespawn(Creature* spirit) override
+    {
+        summons.Despawn(spirit);
     }
 
     void UpdateAI(uint32 diff) override
@@ -2290,19 +2634,14 @@ class spell_he_gouge : public SpellScript
         if (!caster || !target)
             return;
 
-        // If the tank is facing the boss, incapacitate him. Else, just knock him back a bit.
         if (target->isInFront(caster, 2.5f))
         {
             caster->CastSpell(target, SPELL_HE_GOUGE_DMG_STUN, true);
-            
-            if (caster->ToCreature())
+            if (Aura* gouge = target->GetAura(SPELL_HE_GOUGE_DMG_STUN, caster->GetGUID()))
             {
-                if (Unit* fixateTarget = caster->ToCreature()->AI()->SelectTarget(SELECT_TARGET_RANDOM, 0, NonTankSpecTargetSelector()))
-                    caster->CastSpell(fixateTarget, SPELL_HE_FIXATE, true);
-                else if (Unit* fixateTarget = caster->ToCreature()->AI()->SelectTarget(SELECT_TARGET_RANDOM, 0, 150.0f, true, -SPELL_HE_GOUGE_DMG_STUN))
-                    caster->CastSpell(fixateTarget, SPELL_HE_FIXATE, true);
+                gouge->SetMaxDuration(GougeDurationMs);
+                gouge->SetDuration(GougeDurationMs);
             }
-
         }
         else
             caster->CastSpell(target, SPELL_HE_GOUGE_KB, true);
@@ -2378,6 +2717,7 @@ class spell_he_mark_of_anguish : public SpellScript
 
     void SelectTargets(std::list<WorldObject*>&targets)
     {
+        targets.remove_if([](WorldObject* target) { return !target || !target->ToPlayer(); });
         m_targets = targets;
 
         targets.remove_if(TankSpecTargetSelector());
@@ -2415,8 +2755,6 @@ class spell_he_mark_of_anguish_main : public AuraScript
         if (caster->ToCreature())
             caster->ToCreature()->AI()->SetGUID(target->GetGUID());
 
-        target->CastSpell(target, SPELL_DEBILITATION, true);
-
         // Make the Embodied Anguish attack this target.
         if (caster->ToCreature())
         {
@@ -2427,12 +2765,9 @@ class spell_he_mark_of_anguish_main : public AuraScript
 
     void OnTick(AuraEffect const* aurEff)
     {
-        Unit* target = GetTarget();
-
-        if (!target)
-            return;
-
-        target->CastSpell(target, SPELL_MARK_OF_ANGUISH_DAMAGE, true);
+        if (Unit* caster = GetCaster())
+            if (Unit* target = GetTarget())
+                caster->CastSpell(target, SPELL_MARK_OF_ANGUISH_DAMAGE, true);
     }
 
     void Register() override
@@ -2461,13 +2796,6 @@ class spell_he_mark_of_anguish_transfer : public SpellScript
             anguish->CastSpell(anguish, SPELL_SHADOW_WEAKNESS_TRANSFER, true);
             anguish->AI()->AttackStart(target);
             anguish->SetReactState(REACT_PASSIVE);
-        }
-
-        // Achiev
-        if (Creature* rook = ObjectAccessor::GetCreature(*caster, caster->GetInstanceScript() ? caster->GetInstanceScript()->GetGuidData(NPC_ROOK_STONETOE) : ObjectGuid::Empty))
-        {
-            rook->AI()->SetData(TYPE_GO_LONG, (uint32)(caster->GetExactDist2d(target)));
-            rook->AI()->SetGUID(caster->GetGUID());
         }
 
         caster->RemoveAurasDueToSpell(SPELL_MARK_OF_ANGUISH_MAIN);
@@ -2700,39 +3028,18 @@ class spell_sun_calamity : public SpellScript
 {
     PrepareSpellScript(spell_sun_calamity);
 
-    void HandleDummy(SpellEffIndex effIndex)
+    void HandleDummy(SpellEffIndex /*effIndex*/)
     {
         if (Unit* target = GetHitUnit())
         {
-            if (GetCaster()->GetMap()->IsHeroic() && GetCaster()->ToCreature())
-            {
-                int32 bp = 30 + (int32)((GetCaster()->ToCreature()->AI()->GetData(TYPE_CALAMITY_OVERPOWER) - 1) * 10);
-                GetCaster()->CastCustomSpell(target, GetSpellInfo()->Effects[EFFECT_0].BasePoints, &bp, NULL, NULL, true);
-            }
-            else
-                GetCaster()->CastSpell(target, GetSpellInfo()->Effects[EFFECT_0].BasePoints, true);
-
+            GetCaster()->CastSpell(target, SPELL_CALAMITY_DAMAGE, true);
             target->RemoveAurasDueToSpell(SPELL_SHADOW_WORD_BANE_HIT);
-        }
-    }
-
-    void HandleAfterCast()
-    {
-        if (Creature* caster = GetCaster()->ToCreature())
-        {
-            if (!caster->GetMap()->IsHeroic())
-                return;
-
-            int32 bp = 30 + (int32)(caster->AI()->GetData(TYPE_CALAMITY_OVERPOWER) * 10);
-            GetCaster()->CastCustomSpell(caster, SPELL_CALAMITY_OVERPOWER, &bp, NULL, NULL, true);
-            caster->AI()->SetData(TYPE_CALAMITY_OVERPOWER, caster->AI()->GetData(TYPE_CALAMITY_OVERPOWER) + 1);
         }
     }
 
     void Register() override
     {
         OnEffectHitTarget += SpellEffectFn(spell_sun_calamity::HandleDummy, EFFECT_0, SPELL_EFFECT_DUMMY);
-        AfterCast += SpellCastFn(spell_sun_calamity::HandleAfterCast);
     }
 };
 
@@ -2762,13 +3069,33 @@ class spell_embodied_gloom_corruption_shock : public SpellScript
 
     void HandleDummy(SpellEffIndex /*effIndex*/)
     {
-        if (Unit* caster = GetCaster())
-            if (Unit* target = GetHitUnit())
-                caster->CastSpell(target, GetSpellInfo()->Effects[EFFECT_0].BasePoints, true);
+        Unit* caster = GetCaster();
+        Unit* target = GetHitUnit();
+        if (!caster || !target)
+            return;
+
+        if (caster->GetEntry() == NPC_SUN_TENDERHEART)
+        {
+            if (target->ToPlayer() && target->IsAlive() && !HasProtectorMeasures(*caster->ToCreature(), true))
+                caster->CastCustomSpell(target, SPELL_CALAMITY_DAMAGE, &SunShockDamagePct, nullptr, nullptr, true);
+            return;
+        }
+
+        caster->CastSpell(target, GetSpellInfo()->Effects[EFFECT_0].BasePoints, true);
     }
 
     void SelectTargets(std::list<WorldObject*>&targets)
     {
+        if (Creature* caster = GetCaster()->ToCreature())
+            if (caster->GetEntry() == NPC_SUN_TENDERHEART)
+            {
+                targets.clear();
+                if (Player* player = ObjectAccessor::GetPlayer(*caster, caster->AI()->GetGUID(DATA_SUN_SHOCK_TARGET)))
+                    if (player->IsAlive() && !player->IsGameMaster() && caster->InSamePhase(player))
+                        targets.push_back(player);
+                return;
+            }
+
         m_targets = targets;
 
         targets.remove_if(TankSpecTargetSelector());
@@ -2990,30 +3317,13 @@ class spell_sorrow_inferno_strike : public SpellScript
 {
     PrepareSpellScript(spell_sorrow_inferno_strike);
 
-    uint8 targetsCount;
-    uint32 damage;
-
-    bool Load() override
+    void SelectTargets(std::list<WorldObject*>& targets)
     {
-        targetsCount = 1;
-
-        return true;
-    }
-
-    void RecalculateDamage(SpellEffIndex /*effIndex*/)
-    {
-        if (targetsCount > 0)
-            SetHitDamage((GetHitDamage() * sSpellMgr->GetSpellInfo(GetSpellInfo()->Id, GetCaster()->GetMap()->GetDifficulty())->Effects[0].BasePoints) / targetsCount); // why blizzard?
-    }
-
-    void SelectTargets(std::list<WorldObject*>&targets)
-    {
-        targetsCount = targets.size();
+        targets.remove_if([](WorldObject* target) { return !target->ToPlayer(); });
     }
 
     void Register() override
     {
-        OnEffectHitTarget += SpellEffectFn(spell_sorrow_inferno_strike::RecalculateDamage, EFFECT_1, SPELL_EFFECT_SCHOOL_DAMAGE);
         OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_sorrow_inferno_strike::SelectTargets, EFFECT_1, TARGET_UNIT_DEST_AREA_ENEMY);
     }
 };
@@ -3023,10 +3333,9 @@ class spell_bond_of_the_golden_lotus : public SpellScript
 {
     PrepareSpellScript(spell_bond_of_the_golden_lotus);
 
-    void HandleDummy(SpellEffIndex /*effIndex*/)
+    void HandleDummy(SpellEffIndex effectIndex)
     {
-        if (Creature* caster = GetCaster()->ToCreature())
-            caster->AI()->DoAction(ACTION_HEALED_BY_BOND_OF_LOTUS);
+        PreventHitDefaultEffect(effectIndex);
     }
 
     void Register() override
@@ -3164,11 +3473,40 @@ class spell_rook_vengeful_strikes : public SpellScript
 
     void FilterTargets(std::list<WorldObject*>& targets)
     {
-        targets.remove_if([=](WorldObject* target) { return target && target->GetTypeId() != TYPEID_PLAYER; });
+        Unit* caster = GetCaster();
+        if (caster->GetEntry() != NPC_ROOK_STONETOE)
+        {
+            targets.remove_if([](WorldObject* target) { return !target || !target->ToPlayer(); });
+            return;
+        }
+
+        targets.clear();
+        for (auto const& reference : caster->GetMap()->GetPlayers())
+            if (Player* player = reference.GetSource())
+                if (player->IsAlive() && !player->IsGameMaster() && IsWithinProtectorRange(*caster, *player) &&
+                    caster->HasInArc(RookStrikeAngle, player))
+                    targets.push_back(player);
+    }
+
+    void HitFrontal(SpellEffIndex /*effectIndex*/)
+    {
+        Unit* caster = GetCaster();
+        Unit* target = GetHitUnit();
+        if (!target || caster->GetEntry() != NPC_ROOK_STONETOE)
+            return;
+
+        SetHitDamage(int32(RookStrikeDamage));
+        if (SpellInfo const* strike = sSpellMgr->GetSpellInfo(SPELL_VENGEFUL_STRIKES, caster->GetMap()->GetDifficulty()))
+            if (Aura* stun = caster->AddAura(strike, 1u << EFFECT_1, target))
+            {
+                stun->SetMaxDuration(GougeDurationMs);
+                stun->SetDuration(GougeDurationMs);
+            }
     }
 
     void Register() override
     {
+        OnEffectHitTarget += SpellEffectFn(spell_rook_vengeful_strikes::HitFrontal, EFFECT_1, SPELL_EFFECT_SCHOOL_DAMAGE);
         OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_rook_vengeful_strikes::FilterTargets, EFFECT_1, TARGET_UNIT_CONE_ENEMY_104);
     }
 };
@@ -3245,25 +3583,55 @@ class sat_noxious_poison : public IAreaTriggerAura
 {
     void OnInit() override
     {
-        if (GetAreaTrigger() && GetCaster() && GetCaster()->GetInstanceScript() && GetCaster()->GetInstanceScript()->GetBossState(DATA_FALLEN_PROTECTORS) != IN_PROGRESS)
-            GetAreaTrigger()->SetDuration(0);
+        Unit* caster = GetCaster();
+        if (!caster)
+            return;
+
+        if (InstanceScript* instance = caster->GetInstanceScript())
+            if (instance->GetBossState(DATA_FALLEN_PROTECTORS) != IN_PROGRESS)
+            {
+                GetAreaTrigger()->SetDuration(0);
+                return;
+            }
+
+        if (IsCalamityRay(*caster))
+            StartCalamityVisual(*caster, *GetAreaTrigger());
+        else if (IsBrewPool(*caster))
+            SetRange(5.0f);
     }
 
     bool CheckTriggering(WorldObject* triggering) override
     {
-        return triggering && triggering->ToPlayer() && triggering->ToPlayer()->IsAlive();
+        Unit* caster = GetCaster();
+        if (!caster || !triggering || !triggering->ToPlayer() || !triggering->ToPlayer()->IsAlive())
+            return false;
+
+        // The world triggers used for warning markers and the wave are visual only.
+        return caster->GetEntry() != WORLD_TRIGGER || IsBrewPool(*caster);
     }
 
     void OnTriggeringApply(WorldObject* triggering) override
     {
-        if (Player* itr = triggering->ToPlayer())
-            itr->CastSpell(itr, SPELL_NOXIOUS_POISON_AURA, true);
+        if (Player* player = triggering->ToPlayer())
+            if (Unit* caster = GetCaster())
+            {
+                if (IsBrewPool(*caster))
+                    caster->AddAura(SPELL_DEFILED_GROUND_AURA, player);
+                else
+                    player->CastSpell(player, SPELL_NOXIOUS_POISON_AURA, true);
+            }
     }
 
     void OnTriggeringRemove(WorldObject* triggering) override
     {
-        if (Player* itr = triggering->ToPlayer())
-            itr->RemoveAurasDueToSpell(SPELL_NOXIOUS_POISON_AURA);
+        if (Player* player = triggering->ToPlayer())
+            if (Unit* caster = GetCaster())
+            {
+                if (IsBrewPool(*caster))
+                    player->RemoveAurasDueToSpell(SPELL_DEFILED_GROUND_AURA, caster->GetGUID());
+                else
+                    player->RemoveAurasDueToSpell(SPELL_NOXIOUS_POISON_AURA);
+            }
     }
 };
 
@@ -3299,8 +3667,8 @@ void AddSC_fallen_protectors()
     new creature_script<npc_embodied_anguish>("npc_embodied_anguish");
     new creature_script<npc_embodied_despair>("npc_embodied_despair");
     new creature_script<npc_embodied_desperation>("npc_embodied_desperation");
-    new creature_script<npc_despair_spawn>("npc_despair_spawn");
-    new creature_script<npc_desperation_spawn>("npc_desperation_spawn");
+    new creature_script<npc_meditation_spawn>("npc_despair_spawn");
+    new creature_script<npc_meditation_spawn>("npc_desperation_spawn");
     new creature_script<npc_golden_lotus_trigger>("npc_golden_lotus_trigger");
 
     new spell_script<spell_rook_corrupted_brew>("spell_rook_corrupted_brew");

@@ -33,6 +33,8 @@
 #include "Unit.h"
 #include "Player.h"
 #include "Creature.h"
+#include "TemporarySummon.h"
+#include "AreaTrigger.h"
 #include "InstanceScript.h"
 #include "Map.h"
 #include "VehicleDefines.h"
@@ -150,7 +152,7 @@ enum Events
 
 enum Actions
 {
-    ACTION_PUDDLES_MOVE_CENTER = 1,
+    ACTION_SHA_SPLASH_MOVE_CENTER = 1,
     ACTION_STOP_SPLASH_CHECK,
     ACTION_RESET_SWIRLS,
 };
@@ -178,6 +180,7 @@ namespace
     constexpr float ShaSplashMinimumSpacing = 9.0f;
     constexpr float ShaSplashFloorTolerance = 4.0f;
     constexpr Milliseconds ShaSplashPoolDuration = Seconds(16);
+    constexpr float ShaSplashMoveSpeed = 4.5f;
     constexpr int32 SwirlWaveDurationMs = 6 * IN_MILLISECONDS;
     constexpr Milliseconds SwirlRotationDelay = Milliseconds(500);
     constexpr float SwirlJetHalfAngle = float(M_PI / 12.0);
@@ -441,17 +444,19 @@ class boss_immerseus : public CreatureScript
                     me->RemoveChanneledCast(targetGUID);
                 targetGUID = ObjectGuid::Empty;
                 me->InterruptNonMeleeSpells(false);
-                ClearBossPhaseEffects();
+                ClearBossPhaseEffects(/*keepShaSplash=*/true);
+                summons.DoAction(NPC_SHA_BOLT, ACTION_SHA_SPLASH_MOVE_CENTER);
 
                 events.ScheduleEvent(EVENT_SPLIT, 200);
             }
 
-            void ClearBossPhaseEffects()
+            void ClearBossPhaseEffects(bool keepShaSplash = false)
             {
                 swirlTargetGUID = ObjectGuid::Empty;
                 me->RemoveAurasDueToSpell(SPELL_SWIRL);
                 summons.DespawnEntry(NPC_SWIRL_TARGET);
-                DespawnSummon(NPC_SHA_BOLT);
+                if (!keepShaSplash)
+                    DespawnSummon(NPC_SHA_BOLT);
                 DespawnSummon(ImmerseusCongealedSha);
                 me->RemoveAurasDueToSpell(SPELL_SWELLING_CORRUPTION);
 
@@ -461,7 +466,8 @@ class boss_immerseus : public CreatureScript
                 {
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_CORROSIVE_BLAST);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SEEPING_SHA_EFF);
-                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHA_SPLASH_EFF);
+                    if (!keepShaSplash)
+                        instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHA_SPLASH_EFF);
                     instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_SHA_CORRUPTION_DMG);
                 }
             }
@@ -835,27 +841,56 @@ struct npc_sha_splash_bolt_immerseus : public ScriptedAI
 {
     npc_sha_splash_bolt_immerseus(Creature* creature) : ScriptedAI(creature) { }
 
+    bool movingToCenter = false;
+
     void IsSummonedBy(Unit* /*summoner*/) override
     {
         Reset();
         DoCast(me, SPELL_SHA_SPLASH, true);
     }
 
-    void DoAction(int32 actionId) override
+    void DoAction(int32 action) override
     {
-        if (actionId == ACTION_START_INTRO)
+        if (action != ACTION_SHA_SPLASH_MOVE_CENTER || movingToCenter)
+            return;
+
+        TempSummon* pool = me->ToTempSummon();
+        if (!pool)
+            return;
+
+        Movement::MoveSplineInit init(me);
+        init.MoveTo(ImmerseusCenterPos.GetPositionX(), ImmerseusCenterPos.GetPositionY(), ImmerseusCenterPos.GetPositionZ(), false);
+        init.SetVelocity(ShaSplashMoveSpeed);
+        int32 const travelTime = init.Launch();
+        if (travelTime <= 0)
         {
-            me->SetWalk(false);
-            me->SetSpeed(MOVE_RUN, 0.65f);
-
-            if (Creature* immersius = ObjectAccessor::GetCreature(*me, me->GetInstanceScript() ? me->GetInstanceScript()->GetGuidData(DATA_IMMERSEUS) : ObjectGuid::Empty))
-                me->GetMotionMaster()->MovePoint(0, *immersius);
-
-            me->DespawnOrUnsummon(me->GetSplineDuration());
+            me->DespawnOrUnsummon();
+            return;
         }
+
+        // Arrival replaces the normal timed despawn once the pool starts moving.
+        pool->SetTempSummonType(TEMPSUMMON_MANUAL_DESPAWN);
+        movingToCenter = true;
+
+        if (Aura* splash = me->GetAura(SPELL_SHA_SPLASH))
+        {
+            if (splash->GetDuration() >= 0 && splash->GetDuration() < travelTime)
+            {
+                splash->SetMaxDuration(std::max(splash->GetMaxDuration(), travelTime));
+                splash->SetDuration(travelTime);
+            }
+        }
+
+        if (AreaTrigger* splashTrigger = me->GetAreaTrigger(SPELL_SHA_SPLASH))
+            if (splashTrigger->GetDuration() >= 0 && splashTrigger->GetDuration() < travelTime)
+                splashTrigger->SetDuration(travelTime);
     }
 
-    void UpdateAI(uint32 /*diff*/) override { }
+    void UpdateAI(uint32 /*diff*/) override
+    {
+        if (movingToCenter && !me->IsSplineEnabled())
+            me->DespawnOrUnsummon();
+    }
 };
 
 // Swirl 71548
