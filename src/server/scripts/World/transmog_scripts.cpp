@@ -41,6 +41,7 @@ Cant transmogrify rediculus items // Foereaper: would be fun to stab people with
 enum TransmogGossip
 {
     GOSSIP_MENU_TRANSMOGRIFIER      = 900200,   // gossip_menu_option: texts of the transmogrifier
+    GOSSIP_SENDER_WARDROBE          = EQUIPMENT_SLOT_END + 11,
     GOSSIP_OPTION_TRANSMOG_CONFIRM  = 0         // box text: the confirmation before an item is used as the new appearance
 };
 
@@ -73,13 +74,20 @@ class npc_transmogrifier : public CreatureScript
 public:
     npc_transmogrifier() : CreatureScript("npc_transmogrifier") { }
 
-    bool OnGossipHello(Player* player, Creature* creature)
+    bool OnGossipHello(Player* player, Creature* creature) override
+    {
+        return player->GetWardrobe().Open(*player, *creature, true) || ShowMainMenu(player, creature);
+    }
+
+    bool ShowMainMenu(Player* player, Creature* creature)
     {
         WorldSession* session = player->GetSession();
         //if (player->GetQuestStatus(40328) == QUEST_STATUS_REWARDED || player->GetQuestStatus(40329) == QUEST_STATUS_REWARDED)
         {
             if (sT->GetEnableTransmogInfo())
                 player->ADD_GOSSIP_ITEM(GOSSIP_ICON_MONEY_BAG, "|TInterface/ICONS/INV_Misc_Book_11:30:30:-18:0|tHow does transmogrification work?", EQUIPMENT_SLOT_END + 9, 0);
+
+            player->ADD_GOSSIP_ITEM(GOSSIP_ICON_CHAT, "Appearance collection", GOSSIP_SENDER_WARDROBE, 0);
 
             for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
             {
@@ -109,11 +117,16 @@ public:
         WorldSession* session = player->GetSession();
         switch (sender)
         {
+            case GOSSIP_SENDER_WARDROBE:
+                if (player->GetWardrobe().Open(*player, *creature))
+                    return true;
+                session->SendNotification("Install MoP Wardrobe and enable AddonChannel.");
+                return ShowMainMenu(player, creature);
             case EQUIPMENT_SLOT_END: // Show items you can use
                 ShowTransmogItems(player, creature, action);
                 break;
             case EQUIPMENT_SLOT_END + 1: // Main menu
-                OnGossipHello(player, creature);
+                ShowMainMenu(player, creature);
                 break;
             case EQUIPMENT_SLOT_END + 2: // Remove Transmogrifications
             {
@@ -136,7 +149,7 @@ public:
                 }
                 else
                     session->SendNotification(LANG_ERR_UNTRANSMOG_NO_TRANSMOGS);
-                OnGossipHello(player, creature);
+                ShowMainMenu(player, creature);
             } break;
             case EQUIPMENT_SLOT_END + 3: // Remove Transmogrification from single item
             {
@@ -157,7 +170,7 @@ public:
             {
                 if (!sT->GetEnableSets())
                 {
-                    OnGossipHello(player, creature);
+                    ShowMainMenu(player, creature);
                     return true;
                 }
                 if (sT->GetEnableSetInfo())
@@ -174,7 +187,7 @@ public:
             {
                 if (!sT->GetEnableSets())
                 {
-                    OnGossipHello(player, creature);
+                    ShowMainMenu(player, creature);
                     return true;
                 }
                 // action = presetID
@@ -189,7 +202,7 @@ public:
             {
                 if (!sT->GetEnableSets())
                 {
-                    OnGossipHello(player, creature);
+                    ShowMainMenu(player, creature);
                     return true;
                 }
                 // action = presetID
@@ -205,7 +218,7 @@ public:
             {
                 if (!sT->GetEnableSets())
                 {
-                    OnGossipHello(player, creature);
+                    ShowMainMenu(player, creature);
                     return true;
                 }
                 // action = presetID
@@ -220,7 +233,7 @@ public:
             {
                 if (!sT->GetEnableSets() || sT->presetByName[player->GetGUID()].size() >= sT->GetMaxSets())
                 {
-                    OnGossipHello(player, creature);
+                    ShowMainMenu(player, creature);
                     return true;
                 }
                 uint32 cost = 0;
@@ -265,7 +278,7 @@ public:
             {
                 if (!sender && !action)
                 {
-                    OnGossipHello(player, creature);
+                    ShowMainMenu(player, creature);
                     return true;
                 }
                 // sender = slot, action = display
@@ -290,7 +303,7 @@ public:
             return true; // should never happen
         if (!sT->GetEnableSets())
         {
-            OnGossipHello(player, creature);
+            ShowMainMenu(player, creature);
             return true;
         }
         std::string name(code);
@@ -431,6 +444,7 @@ public:
     
     void OnLogin(Player* player)
     {
+        player->GetWardrobe().Load(*player);
         ObjectGuid playerGUID = player->GetGUID();
         sT->entryMap.erase(playerGUID);
         QueryResult result = CharacterDatabase.PQuery("SELECT GUID, FakeEntry FROM custom_transmogrification WHERE Owner = %u", player->GetGUID().GetCounter());
@@ -467,6 +481,7 @@ public:
 
     void OnLogout(Player* player)
     {
+        player->GetWardrobe().Update(*player);
         ObjectGuid pGUID = player->GetGUID();
         for (Transmogrification::transmogData::const_iterator it = sT->entryMap[pGUID].begin(); it != sT->entryMap[pGUID].end(); ++it)
             sT->dataMap.erase(it->first);

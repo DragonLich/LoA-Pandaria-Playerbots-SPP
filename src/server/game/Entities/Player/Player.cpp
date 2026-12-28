@@ -1144,6 +1144,7 @@ void Player::Update(uint32 p_time)
     if (!IsInWorld())
         return;
 
+    _wardrobe.Update(*this);
     sScriptMgr->OnPlayerBeforeUpdate(this, p_time);
 
     uint64 victimGuid = GetVictim() ? GetVictim()->GetGUID() : 0;
@@ -13368,6 +13369,7 @@ void Player::RemoveItem(uint8 bag, uint8 slot, bool update)
     Item* pItem = GetItemByPos(bag, slot);
     if (pItem)
     {
+        _wardrobe.CaptureBeforeRemoval(*this, *pItem);
         TC_LOG_DEBUG("entities.player.items", "STORAGE: RemoveItem bag = %u, slot = %u, item = %u", bag, slot, pItem->GetEntry());
 
         RemoveEnchantmentDurations(pItem);
@@ -13485,11 +13487,13 @@ void Player::MoveItemToInventory(ItemPosCountVec const& dest, Item* pItem, bool 
     }
 }
 
-void Player::DestroyItem(uint8 bag, uint8 slot, bool update)
+void Player::DestroyItem(uint8 bag, uint8 slot, bool update, bool learnAppearance)
 {
     Item* pItem = GetItemByPos(bag, slot);
     if (pItem)
     {
+        if (learnAppearance)
+            _wardrobe.CaptureBeforeRemoval(*this, *pItem);
         TC_LOG_DEBUG("entities.player.items", "STORAGE: DestroyItem bag = %u, slot = %u, item = %u", bag, slot, pItem->GetEntry());
         // Also remove all contained items if the item is a bag.
         // This if () prevents item saving crashes if the condition for a bag to be empty before being destroyed was bypassed somehow.
@@ -16041,19 +16045,7 @@ void Player::SendPreparedQuest(WorldObject* source)
         if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
         {
             if (qmi0.QuestIcon == 4)
-            {
-                // The single-quest shortcut skips HandleQuestgiverCompleteQuest. A synced delivery
-                // can have the supplied item and full credit but still be marked incomplete.
-                if (quest->GetSrcItemId() && quest->Objectives.size() == 1 && GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE)
-                {
-                    QuestObjective const& objective = quest->Objectives.front();
-                    if (objective.Type == QUEST_OBJECTIVE_ITEM && objective.ObjectID == quest->GetSrcItemId() &&
-                        HasItemCount(objective.ObjectID, objective.Amount) && CanCompleteQuest(questId))
-                        CompleteQuest(questId);
-                }
-
                 PlayerTalkClass->SendQuestGiverRequestItems(quest, source->GetGUID(), CanRewardQuest(quest, false), true);
-            }
             // Send completable on repeatable and autoCompletable quest if player don't have quest
             /// @todo verify if check for !quest->IsDaily() is really correct (possibly not)
             else if (!source->hasQuest(questId) && !source->hasInvolvedQuest(questId))
@@ -19367,7 +19359,8 @@ bool Player::LoadFromDB(ObjectGuid guid, CharacterDatabaseQueryHolder const& hol
         SetSkill(SKILL_POLEARMS, 0, 0, 0);
 
     // must be before inventory (some items required reputation check)
-    m_reputationMgr->LoadFromDB(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_REPUTATION),
+    m_reputationMgr->LoadFromDB(
+        holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_REPUTATION),
         holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_REPUTATION_BONUSES));
 
     _LoadInventory(holder.GetPreparedResult(PLAYER_LOGIN_QUERY_LOAD_INVENTORY), time_diff);
@@ -25521,24 +25514,7 @@ void Player::AddComboPoints(Unit* target, int8 count, Spell* spell)
     }
     else
     {
-        int32 const total = int32(m_comboPoints) + count;
-        if (count > 0 && total > 5 && HasAura(114015))
-        {
-            m_comboPoints = 5;
-
-            Aura* anticipation = GetAura(115189);
-            if (!anticipation)
-            {
-                CastSpell(this, 115189, true);
-                anticipation = GetAura(115189);
-                if (anticipation)
-                    anticipation->SetStackAmount(std::min<int32>(total - 5, 5));
-            }
-            else
-                anticipation->SetStackAmount(std::min<int32>(anticipation->GetStackAmount() + total - 5, 5));
-        }
-        else
-            m_comboPoints = std::max<int32>(std::min<int32>(total, 5), 0);
+        m_comboPoints = std::max<int8>(std::min<int8>(m_comboPoints + count, 5), 0);
     }
 
     SendComboPoints();
@@ -29710,8 +29686,8 @@ void Player::RefundItem(Item* item)
     // Delete any references to the refund data
     item->SetNotRefundable(this, true, &trans);
 
-    // Destroy item
-    DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
+    // The refund flag was just cleared above. A returned item cannot unlock its appearance.
+    DestroyItem(item->GetBagSlot(), item->GetSlot(), true, false);
 
     // Grant back extendedcost items
     for (uint8 i = 0; i < MAX_ITEM_EXT_COST_ITEMS; ++i)
@@ -29909,6 +29885,7 @@ uint8 Player::AddVoidStorageItem(const VoidStorageItem& item)
 
     _voidStorageItems[slot] = new VoidStorageItem(item.ItemId, item.ItemEntry,
         item.CreatorGuid, item.ItemRandomPropertyId, item.ItemSuffixFactor, item.ItemUpgradeId);
+    _wardrobe.QueueVoidScan();
     return slot;
 }
 

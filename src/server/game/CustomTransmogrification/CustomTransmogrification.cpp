@@ -298,14 +298,13 @@ uint32 Transmogrification::GetFakeEntry(ObjectGuid itemGUID) const
     return itr3->second.GetCounter();
 }
 
-void Transmogrification::UpdateItem(Player* player, Item* item, uint32 newItemId) const
+void Transmogrification::UpdateItem(Player* player, Item* item, uint32 /*newItemId*/) const
 {
     TC_LOG_DEBUG("Transmogrification.log", "Transmogrification::UpdateItem");
 
     if (item->IsEquipped())
     {
-        Item* newItem = player->GetItemByEntry(newItemId);
-        player->SetVisibleItemSlot(item->GetSlot(), newItem ? newItem : item);
+        player->SetVisibleItemSlot(item->GetSlot(), item);
         if (player->IsInWorld())
             item->SendUpdateToPlayer(player);
     }
@@ -316,6 +315,11 @@ void Transmogrification::DeleteFakeEntry(Player* player, uint8 /*slot*/, Item* i
     //if (!GetFakeEntry(item))
     //    return false;
     DeleteFakeFromDB(itemTransmogrified->GetGUID(), trans);
+    itemTransmogrified->RemoveDynamicModifier(ITEM_MODIFIER_INDEX_TRANSMOGRIFICATION, player);
+    if (trans)
+        trans->PAppend("UPDATE item_instance SET transmogrifyId = 0 WHERE guid = %u", itemTransmogrified->GetGUID().GetCounter());
+    else
+        CharacterDatabase.PExecute("UPDATE item_instance SET transmogrifyId = 0 WHERE guid = %u", itemTransmogrified->GetGUID().GetCounter());
     UpdateItem(player, itemTransmogrified, 0);
 }
 
@@ -324,6 +328,7 @@ void Transmogrification::SetFakeEntry(Player* player, uint32 newEntry, uint8 /*s
     ObjectGuid itemGUID = itemTransmogrified->GetGUID();
     entryMap[player->GetGUID()][itemGUID] = ObjectGuid(uint64(newEntry));
     dataMap[itemGUID] = player->GetGUID();
+    itemTransmogrified->SetDynamicModifier(ITEM_MODIFIER_INDEX_TRANSMOGRIFICATION, newEntry, player);
     CharacterDatabase.PExecute("REPLACE INTO custom_transmogrification (GUID, FakeEntry, Owner) VALUES (%u, %u, %u)", itemGUID.GetCounter(), newEntry, player->GetGUID().GetCounter());
     CharacterDatabase.PExecute("UPDATE item_instance SET transmogrifyId = %u WHERE guid = %u", newEntry, itemGUID.GetCounter());
     UpdateItem(player, itemTransmogrified, newEntry);

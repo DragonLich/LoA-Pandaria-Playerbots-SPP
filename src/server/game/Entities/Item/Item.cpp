@@ -781,6 +781,8 @@ void Item::SetState(ItemUpdateState state, Player* forplayer)
             uState = state;
 
         AddToUpdateQueueOf(forplayer);
+        if (state != ITEM_REMOVED && forplayer && GetOwnerGUID() == forplayer->GetGUID())
+            forplayer->GetWardrobe().QueueScan(*this);
     }
     else
     {

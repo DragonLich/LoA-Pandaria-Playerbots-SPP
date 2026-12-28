@@ -16,6 +16,7 @@
 */
 
 #include "Common.h"
+#include "ObjectGuid.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "GuildMgr.h"
@@ -724,6 +725,14 @@ void WorldSession::HandleAddonMessagechatOpcode(WorldPacket& recvData)
 
     if (prefix.empty() || prefix.length() > 16)
         return;
+
+    if (prefix == Wardrobe::Prefix)
+    {
+        if (type == CHAT_MSG_WHISPER && sWorld->getBoolConfig(CONFIG_ADDON_CHANNEL)
+            && IsAddonRegistered(prefix) && normalizePlayerName(targetName) && targetName == sender->GetName())
+            sender->GetWardrobe().HandleMessage(*sender, message);
+        return;
+    }
 
     // Logging enabled?
     if (sWorld->getBoolConfig(CONFIG_CHATLOG_ADDON))
