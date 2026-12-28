@@ -16,14 +16,17 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <vector>
 
 namespace
 {
-    constexpr uint32 PageSize = 12;
+    constexpr uint32 LegacyPageSize = 12;
+    constexpr uint32 GalleryPageSize = 4;
     constexpr uint32 RequestInterval = 180;
     constexpr uint32 RefreshInterval = 5000;
     constexpr size_t MaxSearchBytes = 96;
@@ -164,10 +167,11 @@ namespace
         Send(player, "RESULT " + std::to_string(request) + " " + result);
     }
 
-    bool ReadNumber(std::istringstream& stream, uint32& number)
+    template<class Integer>
+    bool ReadNumber(std::istringstream& stream, Integer& number)
     {
         std::string token;
-        if (!(stream >> token) || token.size() > 10)
+        if (!(stream >> token) || token.size() > 20)
             return false;
 
         auto end = token.data() + token.size();
@@ -175,15 +179,228 @@ namespace
         return parsed.ec == std::errc() && parsed.ptr == end;
     }
 
-    std::string ItemName(ItemTemplate const& item)
+    void ApplyAppearance(Player& player, Item* target, uint32 entry, uint8 slot)
     {
-        std::string name = item.Name1;
+        sTransmogrification->SetFakeEntry(&player, entry, slot, target);
+        target->UpdatePlayedTime(&player);
+        target->SetNotRefundable(&player);
+        target->ClearSoulboundTradeable(&player);
+    }
+
+    std::string SafeLabel(std::string name)
+    {
         for (char& ch : name)
             if (ch == '|' || uint8(ch) < 32)
                 ch = ' ';
 
         return name;
     }
+
+#ifdef PRESETS
+    uint64 OutfitSaveCost(Transmogrification::slotMap const& items)
+    {
+        if (items.empty())
+            return 0;
+
+        double base = 0;
+        for (auto const& [slot, entry] : items)
+            base += sTransmogrification->GetSpecialPrice(sObjectMgr->GetItemTemplate(entry));
+
+        double scaled = base * sTransmogrification->GetSetCostModifier();
+        double maximum = double(MAX_MONEY_AMOUNT) + 1;
+        if (!std::isfinite(scaled))
+            return uint64(maximum);
+
+        double price = std::trunc(scaled) + sTransmogrification->GetSetCopperCost();
+        return uint64(std::clamp(price, 0.0, maximum));
+    }
+
+    Transmogrification::slotMap CaptureOutfit(Player const& player, std::set<uint32> const& collected)
+    {
+        Transmogrification::slotMap look;
+        for (uint8 slot : Slots)
+        {
+            Item const* equipped = player.GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!equipped)
+                continue;
+
+            uint32 visible = equipped->GetVisibleEntry();
+            if (visible == equipped->GetEntry() && !collected.count(visible))
+                continue;
+
+            ItemTemplate const* appearance = sObjectMgr->GetItemTemplate(visible);
+            if (IsCollectible(appearance) && FitsSlot(*appearance, slot) && CanUseAppearance(player, *appearance, slot))
+                look.emplace(slot, visible);
+        }
+        return look;
+    }
+
+    void SendOutfits(Player& player, uint32 request, std::set<uint32> const& collected, ObjectGuid vendor)
+    {
+        auto* transmog = sTransmogrification;
+        auto& names = transmog->presetByName[player.GetGUID()];
+        auto& sets = transmog->presetById[player.GetGUID()];
+        auto current = CaptureOutfit(player, collected);
+        std::string id = std::to_string(request);
+        bool hasRoom = names.size() < transmog->GetMaxSets();
+
+        std::ostringstream header;
+        header << "OUTFITS " << id << ' ' << AtVendor(player, vendor) << ' ' << hasRoom
+               << ' ' << current.size() << ' ' << OutfitSaveCost(current);
+        Send(player, header.str());
+
+        for (auto const& [preset, rawName] : names)
+        {
+            auto items = sets.find(preset);
+            if (items == sets.end() || items->second.empty())
+                continue;
+
+            std::string name = SafeLabel(rawName);
+            utf8truncate(name, 40);
+            std::string key = id + " " + std::to_string(preset);
+            Send(player, "OUTFIT " + key + " " + name);
+
+            std::ostringstream entries;
+            entries << "LOOK " << key;
+            for (auto const& [slot, entry] : items->second)
+                if (std::find(std::begin(Slots), std::end(Slots), slot) != std::end(Slots))
+                    entries << ' ' << uint32(slot) << ':' << entry;
+            Send(player, entries.str());
+        }
+
+        Send(player, "OUTFITSEND " + id);
+    }
+
+    void SaveOutfit(Player& player, uint32 request, uint64 quotedPrice, std::string const& name,
+        std::set<uint32> const& collected, ObjectGuid vendor)
+    {
+        if (!AtVendor(player, vendor))
+            return SendResult(player, request, "VENDOR");
+
+        std::wstring nameCheck;
+        if (name.empty() || name.size() > 48 || name != SafeLabel(name)
+            || !Utf8toWStr(std::string_view(name), nameCheck))
+            return SendResult(player, request, "OUTFITNAME");
+
+        auto* transmog = sTransmogrification;
+        auto& names = transmog->presetByName[player.GetGUID()];
+        auto& sets = transmog->presetById[player.GetGUID()];
+        uint8 maxSets = transmog->GetMaxSets();
+        if (names.size() >= maxSets)
+            return SendResult(player, request, "OUTFITFULL");
+
+        for (auto const& [id, existing] : names)
+            if (existing == name)
+                return SendResult(player, request, "OUTFITEXISTS");
+
+        uint8 preset = 0;
+        while (preset < maxSets && names.count(preset))
+            ++preset;
+        if (preset == maxSets)
+            return SendResult(player, request, "OUTFITFULL");
+
+        auto items = CaptureOutfit(player, collected);
+        if (items.empty())
+            return SendResult(player, request, "OUTFITEMPTY");
+
+        uint64 price = OutfitSaveCost(items);
+        if (price != quotedPrice)
+            return SendResult(player, request, "OUTFITQUOTE");
+        if (!player.HasEnoughMoney(price))
+            return SendResult(player, request, "GOLD");
+
+        std::ostringstream entries;
+        for (auto const& [slot, entry] : items)
+            entries << uint32(slot) << ' ' << entry << ' ';
+
+        std::string escapedName = name;
+        CharacterDatabase.EscapeString(escapedName);
+        uint32 owner = player.GetGUID().GetCounter();
+        std::string setData = entries.str();
+        CharacterDatabase.DirectPExecute(
+            "INSERT INTO custom_transmogrification_sets (Owner, PresetID, SetName, SetData) VALUES (%u, %u, '%s', '%s')",
+            owner, uint32(preset), escapedName.c_str(), setData.c_str());
+        QueryResult saved = CharacterDatabase.PQuery(
+            "SELECT SetName, SetData FROM custom_transmogrification_sets WHERE Owner = %u AND PresetID = %u",
+            owner, uint32(preset));
+        if (!saved || saved->Fetch()[0].GetString() != name || saved->Fetch()[1].GetString() != setData)
+            return SendResult(player, request, "OUTFITSAVEFAILED");
+
+        if (price)
+            player.ModifyMoney(-int64(price), false);
+        names.emplace(preset, name);
+        sets.insert_or_assign(preset, std::move(items));
+        return SendResult(player, request, "OUTFITSAVED");
+    }
+
+    void UseOutfit(Player& player, uint32 request, uint8 preset, ObjectGuid vendor)
+    {
+        if (!AtVendor(player, vendor))
+            return SendResult(player, request, "VENDOR");
+
+        auto* transmog = sTransmogrification;
+        auto& sets = transmog->presetById[player.GetGUID()];
+        auto found = sets.find(preset);
+        if (found == sets.end())
+            return SendResult(player, request, "OUTFITMISSING");
+
+        uint32 applied = 0;
+        uint32 skipped = 0;
+        for (auto const& [slot, entry] : found->second)
+        {
+            ItemTemplate const* source = sObjectMgr->GetItemTemplate(entry);
+            if (!IsCollectible(source) || !FitsSlot(*source, slot))
+            {
+                ++skipped;
+                continue;
+            }
+
+            Item* target = player.GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!target)
+            {
+                ++skipped;
+                continue;
+            }
+
+            uint32 visible = target->GetVisibleEntry();
+            if (visible == entry)
+                continue;
+
+            if (entry == target->GetEntry())
+                transmog->DeleteFakeEntry(&player, slot, target);
+            else
+            {
+                if (!CanUseAppearance(player, *source, slot) || !MatchesTarget(player, *target, *source))
+                {
+                    ++skipped;
+                    continue;
+                }
+
+                ApplyAppearance(player, target, entry, slot);
+            }
+            ++applied;
+        }
+
+        std::ostringstream result;
+        result << "RESULT " << request << " OUTFITUSED " << applied << ' ' << skipped;
+        Send(player, result.str());
+    }
+
+    void DeleteOutfit(Player& player, uint32 request, uint8 preset)
+    {
+        auto* transmog = sTransmogrification;
+        auto& names = transmog->presetByName[player.GetGUID()];
+        auto& sets = transmog->presetById[player.GetGUID()];
+        if (!names.count(preset))
+            return SendResult(player, request, "OUTFITMISSING");
+
+        CharacterDatabase.DirectPExecute("DELETE FROM custom_transmogrification_sets WHERE Owner = %u AND PresetID = %u",
+            player.GetGUID().GetCounter(), uint32(preset));
+        names.erase(preset);
+        sets.erase(preset);
+        SendResult(player, request, "OUTFITDELETED");
+    }
+#endif
 
     struct Appearance
     {
@@ -321,12 +538,54 @@ void Wardrobe::HandleMessage(Player& player, std::string const& message)
     std::istringstream stream(message);
     std::string command;
     uint32 request;
-    uint32 slot;
-    if (!(stream >> command) || !ReadNumber(stream, request) || !ReadNumber(stream, slot)
-        || std::find(std::begin(Slots), std::end(Slots), slot) == std::end(Slots))
+    if (!(stream >> command) || !ReadNumber(stream, request))
         return;
 
-    if (command == "L")
+    if (command == "O" || command == "S" || command == "U" || command == "D")
+    {
+#ifdef PRESETS
+        if (!sTransmogrification->GetEnableSets())
+            return SendResult(player, request, "OUTFITDISABLED");
+
+        if (command == "O")
+        {
+            Update(player);
+            SendOutfits(player, request, _entries, _vendor);
+        }
+        else if (command == "S")
+        {
+            uint64 price;
+            if (!ReadNumber(stream, price))
+                return SendResult(player, request, "OUTFITQUOTE");
+
+            std::string name;
+            std::getline(stream >> std::ws, name);
+            Update(player);
+            SaveOutfit(player, request, price, name, _entries, _vendor);
+        }
+        else
+        {
+            uint32 preset;
+            std::string extra;
+            if (!ReadNumber(stream, preset) || preset > std::numeric_limits<uint8>::max() || (stream >> extra))
+                return SendResult(player, request, "OUTFITMISSING");
+
+            if (command == "U")
+                UseOutfit(player, request, uint8(preset), _vendor);
+            else
+                DeleteOutfit(player, request, uint8(preset));
+        }
+#else
+        SendResult(player, request, "OUTFITDISABLED");
+#endif
+        return;
+    }
+
+    uint32 slot;
+    if (!ReadNumber(stream, slot) || std::find(std::begin(Slots), std::end(Slots), slot) == std::end(Slots))
+        return;
+
+    if (command == "L" || command == "G")
     {
         uint32 page;
         uint32 compatibleOnly;
@@ -341,7 +600,7 @@ void Wardrobe::HandleMessage(Player& player, std::string const& message)
             if (GetMSTimeDiffToNow(_lastRefresh) >= RefreshInterval)
                 RefreshEntries(player);
             _subscribed = true;
-            SendPage(player, request, uint8(slot), page, compatibleOnly != 0, search);
+            SendPage(player, request, uint8(slot), page, command == "G" ? GalleryPageSize : LegacyPageSize, compatibleOnly != 0, search);
         }
     }
     else if (command == "A")
@@ -354,7 +613,7 @@ void Wardrobe::HandleMessage(Player& player, std::string const& message)
     }
 }
 
-void Wardrobe::SendPage(Player& player, uint32 request, uint8 slot, uint32 page, bool compatibleOnly, std::string const& search)
+void Wardrobe::SendPage(Player& player, uint32 request, uint8 slot, uint32 page, uint32 pageSize, bool compatibleOnly, std::string const& search)
 {
     Item const* target = player.GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
     uint32 visible = target ? target->GetVisibleEntry() : 0;
@@ -382,7 +641,7 @@ void Wardrobe::SendPage(Player& player, uint32 request, uint8 slot, uint32 page,
         if (compatibleOnly && (!usable || (target && !compatible && !current)))
             continue;
 
-        std::string name = ItemName(*item);
+        std::string name = SafeLabel(item->Name1);
         std::wstring sortName;
         if (Utf8toWStr(std::string_view(name), sortName))
             wstrToLower(sortName);
@@ -404,7 +663,7 @@ void Wardrobe::SendPage(Player& player, uint32 request, uint8 slot, uint32 page,
         return a->Item->ItemId < b->Item->ItemId;
     });
 
-    uint32 pages = std::max<uint32>(1, (appearances.size() + PageSize - 1) / PageSize);
+    uint32 pages = std::max<uint32>(1, (appearances.size() + pageSize - 1) / pageSize);
     page = std::max<uint32>(1, std::min(page, pages));
 
     uint32 original = target ? target->GetEntry() : 0;
@@ -418,8 +677,8 @@ void Wardrobe::SendPage(Player& player, uint32 request, uint8 slot, uint32 page,
            << ' ' << (sTransmogrification->RequireToken ? sTransmogrification->TokenAmount : 0);
     Send(player, header.str());
 
-    size_t end = std::min<size_t>(page * PageSize, appearances.size());
-    for (size_t i = (page - 1) * PageSize; i < end; ++i)
+    size_t end = std::min<size_t>(size_t(page) * pageSize, appearances.size());
+    for (size_t i = size_t(page - 1) * pageSize; i < end; ++i)
     {
         Appearance const& appearance = *appearances[i];
         std::string name = appearance.Name;
@@ -487,9 +746,6 @@ void Wardrobe::Apply(Player& player, uint32 request, uint8 slot, uint32 targetGu
     if (cost)
         player.ModifyMoney(-cost, false);
 
-    sTransmogrification->SetFakeEntry(&player, sourceEntry, slot, target);
-    target->UpdatePlayedTime(&player);
-    target->SetNotRefundable(&player);
-    target->ClearSoulboundTradeable(&player);
+    ApplyAppearance(player, target, sourceEntry, slot);
     return SendResult(player, request, "OK");
 }

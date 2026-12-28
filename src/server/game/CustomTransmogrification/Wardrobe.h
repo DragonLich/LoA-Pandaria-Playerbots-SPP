@@ -28,7 +28,7 @@ private:
     void Scan(Player const& player);
     void RefreshEntries(Player const& player);
     void SaveNewEntries(Player& player);
-    void SendPage(Player& player, uint32 request, uint8 slot, uint32 page, bool compatibleOnly, std::string const& search);
+    void SendPage(Player& player, uint32 request, uint8 slot, uint32 page, uint32 pageSize, bool compatibleOnly, std::string const& search);
     void Apply(Player& player, uint32 request, uint8 slot, uint32 target, uint32 source);
 
     std::set<uint32> _entries;
