@@ -4168,11 +4168,21 @@ void Spell::_handle_immediate_phase()
 
 void Spell::_handle_finish_phase()
 {
-    if (m_caster->m_movedPlayer)
+    if (Player* player = m_caster->m_movedPlayer; player && m_needComboPoints)
     {
-        // Take for real after all targets are processed
-        if (m_needComboPoints)
-            m_caster->m_movedPlayer->ClearComboPoints();
+        constexpr uint32 FuryOfTheDestroyer = 109949;
+        ObjectGuid comboTarget;
+        if (m_caster == player && m_spellInfo->SpellFamilyName == SPELLFAMILY_ROGUE &&
+            player->HasAura(FuryOfTheDestroyer) && player->GetComboPoints())
+            comboTarget = player->GetComboTargetGUID();
+
+        // Take for real after all targets are processed.
+        player->ClearComboPoints();
+
+        if (!comboTarget.IsEmpty())
+            if (Unit* target = ObjectAccessor::GetUnit(*player, comboTarget))
+                if (target->IsAlive())
+                    player->AddComboPoints(target, 5, this);
     }
 
     if (m_caster->m_extraAttacks && GetSpellInfo()->HasEffect(SPELL_EFFECT_ADD_EXTRA_ATTACKS))
