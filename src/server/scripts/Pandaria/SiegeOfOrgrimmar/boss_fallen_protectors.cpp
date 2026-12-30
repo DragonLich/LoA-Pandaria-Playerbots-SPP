@@ -32,6 +32,7 @@
 #include "Unit.h"
 #include "Player.h"
 #include "Creature.h"
+#include "TemporarySummon.h"
 #include "InstanceScript.h"
 #include "Map.h"
 #include "VehicleDefines.h"
@@ -97,7 +98,7 @@ enum Spells
 
     SPELL_CORRUPTED_BREW           = 143019, // Dummy on efect 0 to cast SPELL_CORRUPTED_BREW_MISSILE (1, 3, 2, 6 targets).
     SPELL_CORRUPTED_BREW_MISSILE   = 143021, // Triggers SPELL_CORRUPTED_BREW_DAMAGE.
-    SPELL_CORRUPTED_BREW_DAMAGE    = 143023, // Impact damage in 5 yards.
+    SPELL_CORRUPTED_BREW_DAMAGE    = 143023, // Ground impact damage.
     SPELL_CORRUPTED_BREW_OVERPOWER = 145605,
     SPELL_CORRUPTED_BREW_X1        = 145608, // depend of stack amount
     SPELL_CORRUPTED_BREW_X2        = 145609,
@@ -204,7 +205,6 @@ enum Events
     EVENT_HE_DESPERATE_MEASURES,
     EVENT_SUN_DESPERATE_MEASURES,
     EVENT_ROOK_CLOSE_STRIKES,
-    EVENT_HE_CLOSE_GOUGE,
     EVENT_SUN_CLOSE_SHOCK,
 
     EVENT_BERSERK,                           // 900 seconds Normal. 600 seconds Heroic.
@@ -352,14 +352,25 @@ namespace
 
     constexpr float FormationRadius = 25.0f;
     constexpr Milliseconds FormationWarning(1500);
+    constexpr Milliseconds BrewFlightTime = FormationWarning + Seconds(2);
+    constexpr uint32 BrewMissileVisual = 39841;
+    constexpr uint32 CalamityRayVisual = 39842;
+    constexpr uint32 BrewPoolVisual = 39843;
+    constexpr uint32 NymueFrontalVisualKit = 45106;
+    constexpr uint32 BrewLandingVisualKit = 45108;
+    constexpr uint32 PoisonLineVisualKit = 45109;
+    constexpr uint32 FormationFirstAttack = 4000;
     constexpr uint32 FormationAttackInterval = 6500;
-    constexpr int32 PoisonLineDamage = 175000;
+    constexpr uint32 FirstCalamityDelay = FormationFirstAttack + 2 * FormationAttackInterval;
+    constexpr uint32 CalamityInterval = 25000;
+    constexpr int32 GroundDamageBonusPct = 25;
+    constexpr int32 PoisonLineDamage = 175000 * (100 + GroundDamageBonusPct) / 100;
     constexpr float PoisonLineLength = 56.0f;
     constexpr float PoisonLineHalfWidth = 3.0f;
     constexpr float CalamityInitialRadius = 3.0f;
     constexpr float CalamityMaxRadius = 60.0f;
     constexpr float CalamitySpeed = 14.0f;
-    constexpr float CalamityGapHalfAngle = float(M_PI / 6.0);
+    constexpr float CalamityHalfAngle = float(M_PI / 2.0);
     constexpr float RoomFloorTolerance = 3.5f;
 
     bool GetArenaGround(Unit const& source, float x, float y, Position& ground)
@@ -377,6 +388,15 @@ namespace
     {
         return GetArenaGround(source, from.GetPositionX() + radius * std::cos(angle),
             from.GetPositionY() + radius * std::sin(angle), ground);
+    }
+
+    Creature* SummonGroundMarker(Creature& owner, Position const& pos, Milliseconds lifetime)
+    {
+        // SummonTrigger changes the level after the client has seen the creature appear.
+        Creature* marker = owner.SummonCreature(WORLD_TRIGGER, pos, TEMPSUMMON_TIMED_DESPAWN, lifetime);
+        if (marker)
+            marker->SetFaction(owner.GetFaction());
+        return marker;
     }
 
     void RelocateProtector(Creature& protector, Position const& position)
@@ -537,9 +557,9 @@ namespace
         return along >= 0.0f && along <= length && std::abs(across) <= PoisonLineHalfWidth;
     }
 
-    bool IsInCalamityGap(float angle, float gap)
+    bool IsInCalamityArc(float angle, float direction)
     {
-        return std::abs(std::remainder(angle - gap, float(2.0 * M_PI))) <= CalamityGapHalfAngle;
+        return std::abs(std::remainder(angle - direction, float(2.0 * M_PI))) <= CalamityHalfAngle;
     }
 
     bool IsCalamityRay(Unit const& source)
@@ -613,7 +633,8 @@ class boss_rook_stonetoe : public CreatureScript
             bool lotusScheduled = false;
             bool preparingFrontal = false;
             TaskScheduler formationAttacks;
-            uint32 formationTimer = 4000;
+            uint32 formationTimer = FormationFirstAttack;
+            uint32 calamityTimer = FirstCalamityDelay;
             uint8 formationSlot = 0;
             bool formationPaused = false;
             bool eventComplete;
@@ -627,7 +648,8 @@ class boss_rook_stonetoe : public CreatureScript
                 summons.DespawnAll();
                 scheduler.CancelAll();
                 formationAttacks.CancelAll();
-                formationTimer = 4000;
+                formationTimer = FormationFirstAttack;
+                calamityTimer = FirstCalamityDelay;
                 formationSlot = 0;
                 formationPaused = false;
                 me->SetReactState(REACT_DEFENSIVE);
@@ -939,7 +961,7 @@ class boss_rook_stonetoe : public CreatureScript
                         {
                             Position marker;
                             if (ProjectToArenaGround(*me, origin, facing + offset, distance, marker))
-                                ShowGroundMarker(marker, FormationWarning);
+                                ShowGroundTelegraph(marker, NymueFrontalVisualKit, FormationWarning);
                         }
 
                     scheduler.Schedule(FormationWarning, [this, facing](TaskContext)
@@ -1032,9 +1054,11 @@ class boss_rook_stonetoe : public CreatureScript
                     {
                         formationPaused = false;
                         formationTimer = std::max(formationTimer, 2000u);
+                        calamityTimer = std::max(calamityTimer, 2000u);
                     }
 
                     formationAttacks.Update(diff);
+                    UpdateCalamity(diff);
                     if (formationTimer > diff)
                     {
                         formationTimer -= diff;
@@ -1044,6 +1068,10 @@ class boss_rook_stonetoe : public CreatureScript
                     formationTimer = FormationAttackInterval;
                     uint32 const entry = protectorsList[formationSlot];
                     formationSlot = (formationSlot + 1) % protectorsList.size();
+                    // This slot preserves Rook and He's cadence. Calamity has its own timer.
+                    if (entry == NPC_SUN_TENDERHEART)
+                        return;
+
                     Creature* caster = GetStationedProtector(entry);
                     Player* target = FindLivingRaidPlayer();
                     if (!caster || !target)
@@ -1063,25 +1091,56 @@ class boss_rook_stonetoe : public CreatureScript
                         case NPC_HE_SOFTFOOT:
                             WarnPoisonLine(*caster, *target);
                             break;
-                        case NPC_SUN_TENDERHEART:
-                            WarnCalamity(*caster, *target);
-                            break;
                     }
                 }
 
-                void ShowGroundMarker(Position const& pos, Milliseconds lifetime, uint32 sourceSpell = 0)
+                void UpdateCalamity(uint32 diff)
                 {
-                    Creature* marker = me->SummonTrigger(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(),
-                        pos.GetOrientation(), uint32(lifetime.count()));
+                    if (calamityTimer > diff)
+                    {
+                        calamityTimer -= diff;
+                        return;
+                    }
+
+                    calamityTimer = CalamityInterval;
+                    if (Creature* sun = GetStationedProtector(NPC_SUN_TENDERHEART))
+                        if (Player* target = FindLivingRaidPlayer())
+                            WarnCalamity(*sun, *target);
+                }
+
+                ObjectGuid ShowGroundTelegraph(Position const& pos, uint32 visualKit, Milliseconds lifetime)
+                {
+                    if (Creature* marker = SummonGroundMarker(*me, pos, lifetime))
+                    {
+                        marker->SendPlaySpellVisualKit(visualKit, uint32(lifetime.count()), 0);
+                        return marker->GetGUID();
+                    }
+                    return ObjectGuid::Empty;
+                }
+
+                void CreateFormationArea(Position const& pos, uint32 sourceSpell, Milliseconds lifetime)
+                {
+                    Map* map = me->GetMap();
+                    SpellInfo const* areaSpell = sSpellMgr->GetSpellInfo(SPELL_NOXIOUS_POISON_AT, map->GetDifficulty());
+                    if (!areaSpell)
+                        return;
+
+                    Creature* marker = SummonGroundMarker(*me, pos, lifetime);
                     if (!marker)
                         return;
 
-                    if (sourceSpell)
-                        marker->SetUInt32Value(UNIT_FIELD_CREATED_BY_SPELL, sourceSpell);
-                    marker->CastSpell(pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), SPELL_NOXIOUS_POISON_AT, true);
-                    if (AreaTrigger* area = marker->GetAreaTrigger(SPELL_NOXIOUS_POISON_AT))
-                        if (area->GetDuration() > lifetime.count())
-                            area->SetDuration(int32(lifetime.count()));
+                    marker->SetUInt32Value(UNIT_FIELD_CREATED_BY_SPELL, sourceSpell);
+                    uint32 const entry = uint32(areaSpell->Effects[EFFECT_0].MiscValue);
+                    AreaTrigger* area = new AreaTrigger;
+                    if (!area->CreateAreaTrigger(map->GenerateLowGuid<HighGuid::AreaTrigger>(), entry, marker, areaSpell, pos))
+                    {
+                        delete area;
+                        marker->DespawnOrUnsummon();
+                        return;
+                    }
+
+                    if (area->GetDuration() > lifetime.count())
+                        area->SetDuration(int32(lifetime.count()));
                 }
 
                 void WarnBrewImpact(Player const& target)
@@ -1091,15 +1150,21 @@ class boss_rook_stonetoe : public CreatureScript
                     if (!rook || !GetArenaGround(*rook, target.GetPositionX(), target.GetPositionY(), ground))
                         return;
 
-                    ShowGroundMarker(ground, FormationWarning);
-                    formationAttacks.Schedule(FormationWarning, [this, ground](TaskContext)
+                    ObjectGuid const warningGuid = ShowGroundTelegraph(ground, BrewLandingVisualKit, BrewFlightTime + Seconds(1));
+                    float const distance = std::max(rook->GetExactDist(ground), 0.1f);
+                    float const speed = distance * float(IN_MILLISECONDS) / float(BrewFlightTime.count());
+                    rook->SendPlaySpellVisual(BrewMissileVisual, ground.GetPositionX(), ground.GetPositionY(), ground.GetPositionZ(), speed);
+                    formationAttacks.Schedule(BrewFlightTime, [this, ground, warningGuid](TaskContext)
                     {
                         if (Creature* source = GetStationedProtector(NPC_ROOK_STONETOE))
                         {
                             source->CastSpell(ground.GetPositionX(), ground.GetPositionY(), ground.GetPositionZ(),
                                 SPELL_CORRUPTED_BREW_DAMAGE, true);
-                            ShowGroundMarker(ground, Seconds(5), SPELL_CORRUPTED_BREW_DAMAGE);
+                            CreateFormationArea(ground, SPELL_CORRUPTED_BREW_DAMAGE, Seconds(5));
                         }
+
+                        if (Creature* warning = ObjectAccessor::GetCreature(*me, warningGuid))
+                            warning->DespawnOrUnsummon();
                     });
                 }
 
@@ -1108,7 +1173,6 @@ class boss_rook_stonetoe : public CreatureScript
                     Position const origin = he.GetPosition();
                     float const direction = origin.GetAngle(&target);
                     he.SetFacingTo(direction);
-                    he.HandleEmoteCommand(EMOTE_ONESHOT_SPELL_PRECAST);
                     he.TextEmote("He prepares a line of poison. Step sideways!", nullptr, true);
                     float markedLength = 0.0f;
                     for (float distance = 2.5f; distance <= PoisonLineLength; distance += 5.0f)
@@ -1116,7 +1180,8 @@ class boss_rook_stonetoe : public CreatureScript
                         Position marker;
                         if (!ProjectToArenaGround(he, origin, direction, distance, marker))
                             break;
-                        ShowGroundMarker(marker, FormationWarning);
+                        marker.SetOrientation(direction);
+                        ShowGroundTelegraph(marker, PoisonLineVisualKit, FormationWarning);
                         markedLength = std::min(PoisonLineLength, distance + 2.5f);
                     }
 
@@ -1138,48 +1203,39 @@ class boss_rook_stonetoe : public CreatureScript
                 void WarnCalamity(Creature& sun, Player const& target)
                 {
                     Position const origin = sun.GetPosition();
-                    float const towardsPlayer = origin.GetAngle(&target);
-                    float const distance = std::clamp(origin.GetExactDist2d(&target), 12.0f, 38.0f);
-                    float const offset = float(M_PI / 4.0);
-                    Position safeGround;
-                    float gap = towardsPlayer + offset;
-                    if (!ProjectToArenaGround(sun, origin, gap, distance, safeGround))
+                    float const direction = origin.GetAngle(&target);
+                    sun.SetFacingTo(direction);
+                    sun.TextEmote("Calamity is gathering. Move behind Sun!", nullptr, true);
+                    for (uint8 i = 0; i <= 6; ++i)
                     {
-                        gap = towardsPlayer - offset;
-                        if (!ProjectToArenaGround(sun, origin, gap, distance, safeGround))
-                            gap = origin.GetAngle(&fallenProtectorsCenterPos);
-                    }
-
-                    sun.TextEmote("Calamity is gathering. Find the gap in the ring!", nullptr, true);
-                    for (uint8 i = 0; i < 8; ++i)
-                    {
-                        float const angle = float(2.0 * M_PI) * i / 8.0f;
+                        float const angle = direction - CalamityHalfAngle + float(M_PI) * i / 6.0f;
                         Position marker;
-                        if (!IsInCalamityGap(angle, gap) && ProjectToArenaGround(sun, origin, angle, CalamityInitialRadius, marker))
-                            ShowGroundMarker(marker, FormationWarning);
+                        if (ProjectToArenaGround(sun, origin, angle, CalamityInitialRadius, marker))
+                            ShowGroundTelegraph(marker, NymueFrontalVisualKit, FormationWarning);
                     }
 
-                    formationAttacks.Schedule(FormationWarning, [this, origin, gap](TaskContext)
+                    formationAttacks.Schedule(FormationWarning, [this, origin, direction](TaskContext)
                     {
                         if (Creature* source = GetStationedProtector(NPC_SUN_TENDERHEART))
-                            StartCalamity(*source, origin, gap);
+                            StartCalamity(*source, origin, direction);
                     });
                 }
 
-                void StartCalamity(Creature& sun, Position const& origin, float gap)
+                void StartCalamity(Creature& sun, Position const& origin, float direction)
                 {
-                    for (uint8 i = 0; i < 48; ++i)
+                    sun.SetFacingTo(direction);
+                    for (uint8 i = 0; i <= 24; ++i)
                     {
-                        float const angle = float(2.0 * M_PI) * i / 48.0f;
+                        float const angle = direction - CalamityHalfAngle + float(M_PI) * i / 24.0f;
                         Position marker;
-                        if (IsInCalamityGap(angle, gap) || !ProjectToArenaGround(sun, origin, angle, CalamityInitialRadius, marker))
+                        if (!ProjectToArenaGround(sun, origin, angle, CalamityInitialRadius, marker))
                             continue;
 
                         marker.SetOrientation(angle);
-                        ShowGroundMarker(marker, Seconds(5), SPELL_CALAMITY);
+                        CreateFormationArea(marker, SPELL_CALAMITY, Seconds(5));
                     }
 
-                    formationAttacks.Schedule(Milliseconds(100), [this, origin, gap, radius = CalamityInitialRadius,
+                    formationAttacks.Schedule(Milliseconds(100), [this, origin, direction, radius = CalamityInitialRadius,
                         hitPlayers = std::vector<ObjectGuid>()](TaskContext context) mutable
                     {
                         Creature* source = GetStationedProtector(NPC_SUN_TENDERHEART);
@@ -1190,14 +1246,14 @@ class boss_rook_stonetoe : public CreatureScript
                         if (!wave)
                             return;
 
-                        int32 const waveDamagePct = wave->Effects[EFFECT_0].BasePoints;
+                        int32 const waveDamagePct = wave->Effects[EFFECT_0].BasePoints * (100 + GroundDamageBonusPct) / 100;
                         float const nextRadius = std::min(CalamityMaxRadius, radius + CalamitySpeed / 10.0f);
                         for (auto const& reference : source->GetMap()->GetPlayers())
                             if (Player* player = reference.GetSource())
                             {
                                 float const distance = origin.GetExactDist2d(player);
                                 if (IsFormationPlayer(*source, *player) && distance >= radius - 1.5f &&
-                                    distance <= nextRadius + 1.5f && !IsInCalamityGap(origin.GetAngle(player), gap) &&
+                                    distance <= nextRadius + 1.5f && IsInCalamityArc(origin.GetAngle(player), direction) &&
                                     std::find(hitPlayers.begin(), hitPlayers.end(), player->GetGUID()) == hitPlayers.end())
                                 {
                                     source->CastCustomSpell(player, SPELL_CALAMITY_DAMAGE, &waveDamagePct, nullptr, nullptr, true);
@@ -1324,7 +1380,6 @@ class boss_he_softfoot : public CreatureScript
                 if (instance)
                     instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
 
-                events.ScheduleEvent(EVENT_HE_CLOSE_GOUGE, 11000);
                 _JustEngagedWith();
             }
 
@@ -1499,25 +1554,6 @@ class boss_he_softfoot : public CreatureScript
                 {
                     switch (eventId)
                     {
-                        case EVENT_HE_CLOSE_GOUGE:
-                            if (!HasProtectorMeasures(*me, true))
-                                if (Player* target = FindPlayerInProtectorRange(*me))
-                                {
-                                    Talk(TALK_HE_GOUGE_ANN, target);
-                                    ObjectGuid const targetGuid = target->GetGUID();
-                                    scheduler.Schedule(Milliseconds(1200), [this, targetGuid](TaskContext)
-                                    {
-                                        if (!HasProtectorMeasures(*me, true))
-                                            if (Player* victim = ObjectAccessor::GetPlayer(*me, targetGuid))
-                                                if (victim->IsAlive() && IsWithinProtectorRange(*me, *victim))
-                                                    DoCast(victim, SPELL_HE_GOUGE, true);
-                                    });
-                                    events.ScheduleEvent(EVENT_HE_CLOSE_GOUGE, 18000);
-                                    break;
-                                }
-                            events.ScheduleEvent(EVENT_HE_CLOSE_GOUGE, LocalAttackRetry);
-                            break;
-
                         case EVENT_HE_DESPERATE_MEASURES:
                             if (!StartProtectorMeasures(*me, events, EVENT_HE_DESPERATE_MEASURES, measuresState))
                                 break;
@@ -2039,8 +2075,7 @@ struct npc_embodied_sorrow : public npc_rook_measures_spirit
 
     void StartInfernoStrike(Unit& target)
     {
-        Creature* marker = me->SummonTrigger(target.GetPositionX(), target.GetPositionY(), target.GetPositionZ(),
-            target.GetOrientation(), 2500);
+        Creature* marker = SummonGroundMarker(*me, target.GetPosition(), Milliseconds(2500));
         if (!marker)
             return;
 
@@ -3328,6 +3363,33 @@ class spell_sorrow_inferno_strike : public SpellScript
     }
 };
 
+// Brew impact, Inferno Strike, Corruption Shock and the persistent ground pools.
+class spell_fallen_protectors_ground_damage : public SpellScript
+{
+    PrepareSpellScript(spell_fallen_protectors_ground_damage);
+
+    bool Load() override
+    {
+        if (GetCaster()->GetMapId() != 1136)
+            return false;
+
+        InstanceScript* instance = GetCaster()->GetInstanceScript();
+        return instance && instance->GetBossState(DATA_FALLEN_PROTECTORS) == IN_PROGRESS;
+    }
+
+    void IncreaseDamage()
+    {
+        int32 damage = GetHitDamage();
+        if (damage > 0)
+            SetHitDamage(AddPct(damage, GroundDamageBonusPct));
+    }
+
+    void Register() override
+    {
+        OnHit += SpellHitFn(spell_fallen_protectors_ground_damage::IncreaseDamage);
+    }
+};
+
 // Bond of the Golden Lotus 143497
 class spell_bond_of_the_golden_lotus : public SpellScript
 {
@@ -3595,9 +3657,15 @@ class sat_noxious_poison : public IAreaTriggerAura
             }
 
         if (IsCalamityRay(*caster))
+        {
+            GetAreaTrigger()->SetUInt32Value(AREATRIGGER_FIELD_SPELL_VISUAL_ID, CalamityRayVisual);
             StartCalamityVisual(*caster, *GetAreaTrigger());
+        }
         else if (IsBrewPool(*caster))
+        {
+            GetAreaTrigger()->SetUInt32Value(AREATRIGGER_FIELD_SPELL_VISUAL_ID, BrewPoolVisual);
             SetRange(5.0f);
+        }
     }
 
     bool CheckTriggering(WorldObject* triggering) override
@@ -3693,6 +3761,7 @@ void AddSC_fallen_protectors()
     new spell_script<spell_he_shadowstep_selector>("spell_he_shadowstep_selector");
     new spell_script<spell_he_mark_of_anguish_eff>("spell_he_mark_of_anguish_eff");
     new spell_script<spell_sorrow_inferno_strike>("spell_sorrow_inferno_strike");
+    new spell_script<spell_fallen_protectors_ground_damage>("spell_fallen_protectors_ground_damage");
     new spell_script<spell_bond_of_the_golden_lotus>("spell_bond_of_the_golden_lotus");
     new spell_script<spell_noxious_poison_missle>("spell_noxious_poison_missle");
     new aura_script<spell_he_instance_poison>("spell_he_instance_poison");

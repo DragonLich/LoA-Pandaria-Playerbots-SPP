@@ -1038,9 +1038,25 @@ struct npc_lingering_corruption : public customCreatureAI
     TaskScheduler scheduler;
     Position pos;
 
+    bool CanRespawn() override
+    {
+        if (InstanceScript* script = me->GetInstanceScript())
+            return script->GetData(DATA_SHA_OF_PRIDE_PRE_EVENT) != DONE &&
+                script->GetBossState(DATA_SHA_OF_PRIDE) != DONE;
+
+        return true;
+    }
+
     void Reset() override
     {
         scheduler.CancelAll();
+        if (!CanRespawn())
+        {
+            // Defer removal during grid loading until the creature is fully initialized.
+            me->DespawnOrUnsummon(1);
+            return;
+        }
+
         me->SetSpeed(MOVE_RUN, 0.9f);
 
         scheduler
