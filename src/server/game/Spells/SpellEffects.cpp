@@ -4678,6 +4678,11 @@ void Spell::EffectAddComboPoints(SpellEffIndex /*effIndex*/)
     if (damage <= 0)
         return;
 
+    // Fan of Knives awards combo points once in Spell::_handle_finish_phase,
+    // based on successful hits. Keep the effect's target selection unchanged.
+    if (m_spellInfo->Id == 51723)
+        return;
+
     m_caster->m_movedPlayer->AddComboPoints(unitTarget, damage, this);
 }
 

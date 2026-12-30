@@ -3227,6 +3227,12 @@ SpellMissInfo Spell::DoSpellHitOnUnit(Unit* unit, uint32 effectMask, bool scaleA
         if (effectMask & (1 << effectNumber))
             HandleEffects(unit, nullptr, nullptr, nullptr, effectNumber, SPELL_EFFECT_HANDLE_HIT_TARGET);
 
+    // Fan of Knives: count successful damage-effect hits, not selected targets.
+    // DoAllEffectOnTarget processes each unique unit GUID only once per cast.
+    if (m_spellInfo->Id == 51723 && m_missInfo == SPELL_MISS_NONE &&
+        unit != m_caster && (effectMask & (1u << EFFECT_0)) && m_comboPointGain < 5)
+        ++m_comboPointGain;
+
     return SPELL_MISS_NONE;
 }
 
@@ -4183,6 +4189,26 @@ void Spell::_handle_finish_phase()
             if (Unit* target = ObjectAccessor::GetUnit(*player, comboTarget))
                 if (target->IsAlive())
                     player->AddComboPoints(target, 5, this);
+    }
+
+    // Fan of Knives: award the capped total after all targets have been processed.
+    // EFFECT_1 retains the original combo-target filter in spell_rog_fan_of_knives.
+    if (m_spellInfo->Id == 51723 && m_comboPointGain > 0)
+    {
+        if (Player* player = m_caster->m_movedPlayer)
+        {
+            for (auto const& targetInfo : m_UniqueTargetInfo)
+            {
+                if (!(targetInfo.effectMask & (1u << EFFECT_1)))
+                    continue;
+
+                if (Unit* comboTarget = ObjectAccessor::GetUnit(*m_caster, targetInfo.targetGUID))
+                    player->AddComboPoints(comboTarget, m_comboPointGain, this);
+                break;
+            }
+        }
+
+        m_comboPointGain = 0;
     }
 
     if (m_caster->m_extraAttacks && GetSpellInfo()->HasEffect(SPELL_EFFECT_ADD_EXTRA_ATTACKS))
