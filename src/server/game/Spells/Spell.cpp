@@ -3441,7 +3441,7 @@ bool Spell::UpdateChanneledTargetList()
     return channelTargetEffectMask == 0;
 }
 
-void Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggeredByAura)
+SpellCastResult Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggeredByAura)
 {
     if (m_CastItem)
         m_castItemGUID = m_CastItem->GetGUID();
@@ -3485,14 +3485,14 @@ void Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggered
     {
         SendCastResult(SPELL_FAILED_SPELL_IN_PROGRESS);
         finish(false);
-        return;
+        return SPELL_FAILED_SPELL_IN_PROGRESS;
     }
 
     if (DisableMgr::IsDisabledFor(DISABLE_TYPE_SPELL, m_spellInfo->Id, m_caster))
     {
         SendCastResult(SPELL_FAILED_SPELL_UNAVAILABLE);
         finish(false);
-        return;
+        return SPELL_FAILED_SPELL_UNAVAILABLE;
     }
     LoadScripts();
 
@@ -3539,7 +3539,7 @@ void Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggered
         if (Player* player = m_caster->ToPlayer())
             player->RestoreSpellMods(this);
         finish(false);
-        return;
+        return result;
     }
 
     // Prepare data for triggers
@@ -3577,7 +3577,7 @@ void Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggered
     {
         SendCastResult(SPELL_FAILED_MOVING);
         finish(false);
-        return;
+        return SPELL_FAILED_MOVING;
     }
 
     // set timer base at cast time
@@ -3656,6 +3656,8 @@ void Spell::prepare(SpellCastTargets const* targets, AuraEffect const* triggered
         else if (!m_casttime && m_spellInfo->StartRecoveryTime && GetCurrentContainer() == CURRENT_GENERIC_SPELL)
             m_instantSpellDelayed = true;
     }
+
+    return SPELL_CAST_OK;
 }
 
 void Spell::cancel()
@@ -8345,6 +8347,10 @@ bool Spell::CheckEffectTarget(Unit const* target, uint32 eff) const
                 caster = m_caster;
             if (m_targets.HasDst())
             {
+                // A teleport to a spell_target_position: that point can be far away or on another map, there is nothing to see from here
+                if (target == m_caster && m_spellInfo->Effects[eff].Effect == SPELL_EFFECT_TELEPORT_UNITS && m_spellInfo->Effects[eff].TargetA.GetTarget() == TARGET_DEST_DB)
+                    return true;
+
                 // Skip LOS check for self-targeting effects of a spell, that was dest-targeted via spell_target_position
                 // Fixes cases with self-targeted effects following a TARGET_DEST_DB teleport
                 if (m_spellInfo->Effects[eff].TargetA.GetTarget() == TARGET_UNIT_CASTER || m_spellInfo->Effects[eff].TargetB.GetTarget() == TARGET_UNIT_CASTER)
