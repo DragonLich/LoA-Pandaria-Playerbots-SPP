@@ -19,6 +19,7 @@
 #include "GridObject.h"
 #include "Log.h"
 #include "MapReference.h"
+#include "MovementTypedefs.h"
 #include "ObjectMgr.h"
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
@@ -26,7 +27,9 @@
 #include "Vehicle.h"
 #include "WorldSession.h"
 
+#include <array>
 #include <optional>
+#include <set>
 
 enum Spells
 {
@@ -142,36 +145,58 @@ namespace
     constexpr uint32 FrontalPanelDisplay = 65140;
     constexpr uint32 LineMarkerEntry = 900716;
     constexpr uint32 LineMarkerDisplay = 65146;
-    constexpr uint32 MortarGroundVisualKit = 45108;
+    constexpr uint32 TrackingWaveDisplay = 65147;
+    constexpr uint32 SiegeMineGroundVisualKit = 45108;
+    constexpr uint32 MortarGroundVisualKit = 45113;
     constexpr uint32 DropMineSpell = 200714;
+    constexpr uint32 PickUpMineSpell = 200716;
     constexpr uint16 MineActionBar = 6000;
-    constexpr uint32 TrackingLaserDamageSpell = 147031; // Visual-free, single-target Fire damage.
-    constexpr uint32 LineDamage = 250000;
+    constexpr uint16 PickUpMineActionBar = 6001;
+    constexpr float MinePickupRange = 4.0f;
+    constexpr uint32 MineActionRefreshTime = 150;
+    constexpr auto MineActionCooldown = Seconds(1);
+    constexpr uint32 TrackingRocketVisualSpell = 147030;
+    constexpr uint32 TrackingRocketDamageSpell = 147031;
+    constexpr uint32 LineDamage = 150000;
     constexpr uint32 MineDamage = 10000000;
     constexpr uint32 MortarDamage = 210000;
     constexpr uint32 FrontDamage = 240000;
     constexpr uint32 SiegeMineDamage = 130000;
     constexpr float ArenaRadius = 85.0f;
-    constexpr float MortarRadius = 5.0f;
+    constexpr float ArenaFloorRadius = ArenaRadius - 2.0f;
+    constexpr float MortarRadius = 10.0f;
+    constexpr float MortarDamageRadius = MortarRadius - 1.0f;
+    constexpr float SiegeMineVisualRadius = 5.0f;
     constexpr float SiegeMineRadius = 4.5f;
     constexpr float LineHalfWidth = 2.5f;
     constexpr float LineSegmentLength = 8.0f;
+    constexpr float HiddenLinePanelScale = 0.001f;
+    constexpr uint32 LineSegmentsPerRay = 3;
+    constexpr float LineRange = LineSegmentLength * LineSegmentsPerRay;
+    constexpr float WaveHalfLength = 2.0f;
+    constexpr float WaveDistancePerUpdate = 2.0f;
+    constexpr float ShockPulseHorizontalSpeed = 34.0f;
+    constexpr float ShockPulseVerticalSpeed = 8.0f;
     constexpr float MineClearance = 2.0f;
     constexpr float FrontalRange = 24.0f;
     constexpr float HalfPi = 1.57079633f;
+    constexpr std::array<float, 3> TrackingAngles = {0.0f, 4.0f * HalfPi / 3.0f, 8.0f * HalfPi / 3.0f};
     constexpr float FrontalHalfAngle = HalfPi / 3.0f;
     constexpr float FrontalSlope = 0.57735027f; // tan(FrontalHalfAngle)
     constexpr uint32 AssaultTime = 82000;
     constexpr uint32 SiegeTime = 40000;
-    constexpr uint32 LineWarningTime = 7000;
-    constexpr uint32 LineUpdateTime = 50;
-    constexpr uint32 LineLockTime = 200;
-    constexpr float LineTurnBlend = 0.65f;
+    constexpr uint32 LineWarningTime = 4000;
+    constexpr uint32 RocketFlightTime = 750;
+    constexpr uint32 LineFollowInterval = 50;
     constexpr float LineUpdateDistance = 0.10f;
-    constexpr uint32 LineMarkerLifetime = LineWarningTime + 1200;
+    constexpr uint32 WaveUpdateInterval = 50;
+    constexpr uint32 LineMarkerLifetime = LineWarningTime + 1500;
     constexpr uint32 LineChaseTime = LineWarningTime + 2500;
     constexpr uint32 FrontalWarningTime = 3400;
     constexpr uint32 MortarFlightTime = 4400;
+    constexpr uint32 MortarStaggerTime = 220;
+    constexpr uint32 MortarShotsPerVolley = 12;
+    constexpr uint32 OverlapMortarMissileCount = 3;
     constexpr uint32 SiegeMineWarningTime = 4200;
     constexpr uint32 AssaultTasks = 1;
     constexpr uint32 SiegeTasks = 2;
@@ -190,15 +215,24 @@ namespace
         EVENT_END_SIEGE,
     };
 
-    float TrackingLineLength(Position const& origin, Position const& target)
-    {
-        return std::ceil((origin.GetExactDist2d(&target) + 2.0f) / LineSegmentLength) * LineSegmentLength;
-    }
-
     bool InBlast(Position const& position, Position const& center, float radius)
     {
         return position.GetExactDist2d(&center) <= radius &&
             std::abs(position.GetPositionZ() - center.GetPositionZ()) <= 4.0f;
+    }
+
+    float DistanceToMineRoute(Position const& position, Position const& park, Position const& escape)
+    {
+        float const dx = escape.GetPositionX() - park.GetPositionX();
+        float const dy = escape.GetPositionY() - park.GetPositionY();
+        float const x = position.GetPositionX() - park.GetPositionX();
+        float const y = position.GetPositionY() - park.GetPositionY();
+        float const lengthSquared = dx * dx + dy * dy;
+        if (lengthSquared == 0.0f)
+            return std::hypot(x, y);
+
+        float const along = std::clamp((x * dx + y * dy) / lengthSquared, 0.0f, 1.0f);
+        return std::hypot(x - along * dx, y - along * dy);
     }
 
     bool InFrontal(Position const& origin, float angle, Position const& position, float padding = 0.0f)
@@ -331,26 +365,45 @@ public:
 
         bool PickUpMine(Creature& mine, Player& player)
         {
-            if (!active || carrier || mine.GetGUID() != groundMine || !IsParticipant(player) ||
-                !player.IsWithinDistInMap(&mine, 4.0f) || !player.IsWithinLOSInMap(&mine))
+            if (!CanPickUpMine(mine, player))
                 return false;
 
-            OverrideSpellDataEntry const* extraAction = sOverrideSpellDataStore.LookupEntry(MineActionBar);
-            if (!extraAction || extraAction->spellId[0] != DropMineSpell || !sSpellMgr->GetSpellInfo(DropMineSpell))
+            if (!IsMineActionConfigured(MineActionBar, DropMineSpell))
             {
                 player.GetSession()->SendNotification("Drop Mine is unavailable. Check the server spell DBC files.");
                 return false;
             }
 
+            pendingMinePickup.Clear();
+            ClearMinePickupActions();
             carrier = player.GetGUID();
             previousActionBar = player.GetUInt16Value(PLAYER_FIELD_BYTES2, 1);
             player.AddTemporarySpell(DropMineSpell);
             player.SetUInt16Value(PLAYER_FIELD_BYTES2, 1, MineActionBar);
+            player.AddCustomCooldown(DropMineSpell, MineActionCooldown);
+            if (sSpellMgr->GetSpellInfo(PickUpMineSpell))
+                player.AddCustomCooldown(PickUpMineSpell, MineActionCooldown);
             player.AddAura(CarryingMineSpell, &player);
             mine.RemoveFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK);
             mine.SetDisplayId(HiddenMineDisplay);
             player.GetSession()->SendNotification("Volatile Mine picked up. Use the Drop Mine extra action button to set it down.");
             return true;
+        }
+
+        bool CanPickUpMineWithAction(Player const& player) const
+        {
+            if (pendingMinePickup || player.GetUInt16Value(PLAYER_FIELD_BYTES2, 1) != PickUpMineActionBar ||
+                pickupActionPlayers.find(player.GetGUID()) == pickupActionPlayers.end() || player.HasSpellCooldown(PickUpMineSpell))
+                return false;
+
+            Creature const* mine = ObjectAccessor::GetCreature(*me, groundMine);
+            return mine && CanPickUpMine(*mine, player);
+        }
+
+        void QueueMinePickup(Player const& player)
+        {
+            if (CanPickUpMineWithAction(player))
+                pendingMinePickup = player.GetGUID();
         }
 
         bool IsMineCarrier(Player const& player) const
@@ -360,7 +413,7 @@ public:
 
         bool CanDropMine(Player const& player) const
         {
-            return IsMineCarrier(player) && !mineDetonationPending && !pendingMineDrop;
+            return IsMineCarrier(player) && !mineDetonationPending && !pendingMineDrop && !player.HasSpellCooldown(DropMineSpell);
         }
 
         void DamageDealt(Unit* victim, uint32& damage, DamageEffectType damageType) override
@@ -374,7 +427,7 @@ public:
 
         void QueueMineDetonation(Player const& player)
         {
-            if (!CanDropMine(player) || wipeTriggered || player.GetCommandStatus(CHEAT_GOD))
+            if (!IsMineCarrier(player) || mineDetonationPending || pendingMineDrop || wipeTriggered || player.GetCommandStatus(CHEAT_GOD))
                 return;
 
             Position floor = player.GetPosition();
@@ -391,8 +444,11 @@ public:
                 pendingMineDrop = player.GetPosition();
         }
 
-        void DropMineOnLogout(Player const& player)
+        void HandleMineLogout(Player const& player)
         {
+            if (pendingMinePickup == player.GetGUID())
+                pendingMinePickup.Clear();
+            ClearMinePickupAction(player.GetGUID());
             if (IsMineCarrier(player) && !mineDetonationPending)
                 DropMineAt(pendingMineDrop.value_or(player.GetPosition()));
         }
@@ -405,6 +461,15 @@ public:
 
             if (pendingMineDrop)
                 DropMineAt(*pendingMineDrop);
+
+            if (pendingMinePickup)
+            {
+                ObjectGuid const guid = pendingMinePickup;
+                pendingMinePickup.Clear();
+                if (Player* player = ObjectAccessor::GetPlayer(*me, guid); player && CanPickUpMineWithAction(*player))
+                    if (Creature* mine = ObjectAccessor::GetCreature(*me, groundMine))
+                        PickUpMine(*mine, *player);
+            }
 
             if (mineDetonationPending)
                 DetonateMine();
@@ -420,6 +485,13 @@ public:
 
             emptyTime = 0;
             UpdateMine();
+            if (diff >= mineActionTimer)
+            {
+                mineActionTimer = MineActionRefreshTime;
+                UpdateMinePickupActions();
+            }
+            else
+                mineActionTimer -= diff;
             mechanics.Update(diff);
             if (mineDetonationPending)
                 DetonateMine();
@@ -433,6 +505,7 @@ public:
             if (!active || wipeTriggered)
                 return;
 
+            UpdateTrackingFollow(diff);
             phaseElapsed += std::min(diff, 120000u);
             uint32 const progress = std::min(100u, phaseElapsed * 100u / (siege ? SiegeTime : AssaultTime));
             me->SetPower(POWER_ENERGY, siege ? 100 - progress : progress);
@@ -493,22 +566,42 @@ public:
         }
 
     private:
+        struct TrackingPanel
+        {
+            ObjectGuid guid;
+            Position center;
+        };
+
+        struct TrackingRay
+        {
+            std::array<TrackingPanel, LineSegmentsPerRay> panels;
+            std::size_t activePanels = 0;
+            ObjectGuid wave;
+        };
+
         TaskScheduler mechanics;
         Position arena;
         Position minePosition;
-        Position lineEnd;
-        std::vector<ObjectGuid> lineSegments;
+        Position trackingOrigin;
+        std::array<TrackingRay, TrackingAngles.size()> trackingRays;
+        std::vector<ObjectGuid> trackingVictims;
         std::optional<Position> pendingMineDrop;
+        ObjectGuid pendingMinePickup;
+        ObjectGuid trackingTarget;
+        std::set<ObjectGuid> pickupActionPlayers;
         ObjectGuid groundMine;
         ObjectGuid carrier;
         uint32 phaseElapsed = 0;
         uint32 emptyTime = 0;
         uint32 assaultWarnings = 0;
         uint32 assaultCount = 0;
+        uint32 mineActionTimer = 0;
+        uint32 lineFollowTimer = 0;
         uint16 previousActionBar = 0;
         bool active = false;
         bool siege = false;
         bool mineSpawned = false;
+        bool mineWasDropped = false;
         bool mineSpawnFailed = false;
         bool mineDetonationPending = false;
         bool frontalModelWarningSent = false;
@@ -555,7 +648,7 @@ public:
 
         bool FindFloor(Position& position) const
         {
-            if (position.GetExactDist2d(&arena) > ArenaRadius - 2.0f)
+            if (position.GetExactDist2d(&arena) > ArenaFloorRadius)
                 return false;
 
             float const x = position.GetPositionX();
@@ -572,7 +665,9 @@ public:
         void ClearEncounter()
         {
             active = false;
+            siege = false;
             mineSpawned = false;
+            mineWasDropped = false;
             mineSpawnFailed = false;
             mineDetonationPending = false;
             frontalModelWarningSent = false;
@@ -581,9 +676,11 @@ public:
             emptyTime = 0;
             assaultWarnings = 0;
             assaultCount = 0;
+            mineActionTimer = 0;
+            me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_DISABLE_MOVE);
             mechanics.CancelAll();
             events.Reset();
-            ClearLineSegments();
+            ClearTrackingRays();
             ClearMine();
             if (instance)
             {
@@ -608,10 +705,72 @@ public:
             previousActionBar = 0;
         }
 
+        bool IsMineActionConfigured(uint16 actionBar, uint32 spell) const
+        {
+            OverrideSpellDataEntry const* entry = sOverrideSpellDataStore.LookupEntry(actionBar);
+            return entry && entry->spellId[0] == spell && sSpellMgr->GetSpellInfo(spell);
+        }
+
+        bool CanPickUpMine(Creature const& mine, Player const& player) const
+        {
+            return active && !wipeTriggered && !mineDetonationPending && !carrier && mine.GetGUID() == groundMine &&
+                !mine.IsDestroyedObject() && IsParticipant(player) && player.IsWithinDistInMap(&mine, MinePickupRange) &&
+                player.IsWithinLOSInMap(&mine);
+        }
+
+        void ClearMinePickupAction(ObjectGuid guid)
+        {
+            if (!pickupActionPlayers.erase(guid))
+                return;
+
+            if (Player* player = ObjectAccessor::FindPlayer(guid))
+            {
+                if (player->GetUInt16Value(PLAYER_FIELD_BYTES2, 1) == PickUpMineActionBar)
+                    player->SetUInt16Value(PLAYER_FIELD_BYTES2, 1, 0);
+                player->RemoveTemporarySpell(PickUpMineSpell);
+            }
+        }
+
+        void ClearMinePickupActions()
+        {
+            while (!pickupActionPlayers.empty())
+                ClearMinePickupAction(*pickupActionPlayers.begin());
+        }
+
+        void UpdateMinePickupActions()
+        {
+            Creature const* mine = carrier ? nullptr : ObjectAccessor::GetCreature(*me, groundMine);
+            if (!mine || !IsMineActionConfigured(PickUpMineActionBar, PickUpMineSpell))
+            {
+                ClearMinePickupActions();
+                return;
+            }
+
+            for (auto it = pickupActionPlayers.begin(); it != pickupActionPlayers.end();)
+            {
+                ObjectGuid const guid = *it++;
+                Player const* player = ObjectAccessor::GetPlayer(*me, guid);
+                if (!player || player->GetUInt16Value(PLAYER_FIELD_BYTES2, 1) != PickUpMineActionBar || !CanPickUpMine(*mine, *player))
+                    ClearMinePickupAction(guid);
+            }
+
+            for (auto const& reference : me->GetMap()->GetPlayers())
+            {
+                Player* player = reference.GetSource();
+                if (!player || player->GetUInt16Value(PLAYER_FIELD_BYTES2, 1) || !CanPickUpMine(*mine, *player))
+                    continue;
+
+                pickupActionPlayers.insert(player->GetGUID());
+                player->AddTemporarySpell(PickUpMineSpell);
+                player->SetUInt16Value(PLAYER_FIELD_BYTES2, 1, PickUpMineActionBar);
+            }
+        }
+
         void ShowGroundMine(Creature& mine)
         {
             mine.SetDisplayId(VolatileMineDisplay);
-            mine.SetObjectScale(GroundMineScale);
+            float const baseScale = mine.GetCreatureTemplate()->scale;
+            mine.SetObjectScale(mineWasDropped ? baseScale * GroundMineScale : baseScale);
             mine.SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK);
         }
 
@@ -620,6 +779,8 @@ public:
             if (FindFloor(floor))
                 minePosition = floor;
 
+            mineWasDropped = true;
+            mineActionTimer = MineActionRefreshTime;
             ClearCarrier();
             if (Creature* mine = ObjectAccessor::GetCreature(*me, groundMine); mine && !mine->IsDestroyedObject())
             {
@@ -633,6 +794,8 @@ public:
 
         void ClearMine()
         {
+            pendingMinePickup.Clear();
+            ClearMinePickupActions();
             ClearCarrier();
             ObjectGuid const lastGroundMine = groundMine;
             groundMine.Clear();
@@ -688,6 +851,7 @@ public:
             mineDetonationPending = false;
             wipeTriggered = true;
             Announce("The volatile mine detonates!");
+            ClearTrackingRays();
             ClearMine();
             SpellInfo const* spell = sSpellMgr->GetSpellInfo(SPELL_CRAWLER_MINE_BLAST, me->GetMap()->GetDifficulty());
             for (auto const& reference : me->GetMap()->GetPlayers())
@@ -705,9 +869,13 @@ public:
 
         void SetStationary(bool stationary)
         {
+            if (siege && !stationary)
+                return;
+
             SetCombatMovement(!stationary);
             if (stationary)
             {
+                me->GetMotionMaster()->Remove(CHASE_MOTION_TYPE, MOTION_SLOT_ACTIVE);
                 me->StopMoving();
                 me->GetMotionMaster()->MoveIdle();
             }
@@ -718,12 +886,13 @@ public:
         void StartAssault(bool opener)
         {
             mechanics.CancelGroup(SiegeTasks);
-            ClearLineSegments();
+            ClearTrackingRays();
             summons.DespawnEntry(NPC_CUTTER_LASER);
             events.Reset();
             phaseElapsed = 0;
             ++assaultCount;
             siege = false;
+            me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_DISABLE_MOVE);
             me->SetPower(POWER_ENERGY, 0);
             me->SetAnimTier(AnimTier::Ground);
             SetStationary(false);
@@ -758,11 +927,12 @@ public:
         void StartSiege()
         {
             mechanics.CancelGroup(AssaultTasks);
-            ClearLineSegments();
+            ClearTrackingRays();
             assaultWarnings = 0;
             events.Reset();
             phaseElapsed = 0;
             siege = true;
+            me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_DISABLE_MOVE);
             me->SetPower(POWER_ENERGY, 100);
             me->SetAnimTier(AnimTier::Fly);
             SetStationary(true);
@@ -867,21 +1037,21 @@ public:
             });
         }
 
-        void WarnBlast(Position const& center, uint32 delay, bool siegeMine)
+        void WarnBlast(Position const& center, uint32 delay, bool siegeMine, bool showMissile = true)
         {
-            float const radius = siegeMine ? SiegeMineRadius : MortarRadius;
+            float const radius = siegeMine ? SiegeMineRadius : MortarDamageRadius;
             uint32 const group = siegeMine ? SiegeTasks : AssaultTasks;
             if (Creature* marker = me->SummonTrigger(center.GetPositionX(), center.GetPositionY(),
                 center.GetPositionZ(), 0.0f, delay + 300))
             {
                 if (siegeMine)
-                    marker->SetObjectScale(radius / MortarRadius);
+                    marker->SetObjectScale(radius / SiegeMineVisualRadius);
 
-                mechanics.Schedule(Milliseconds(100), group, [this, guid = marker->GetGUID(), delay](TaskContext)
+                mechanics.Schedule(Milliseconds(100), group, [this, guid = marker->GetGUID(), delay, siegeMine](TaskContext)
                 {
                     if (!wipeTriggered)
                         if (Creature* ground = ObjectAccessor::GetCreature(*me, guid))
-                            ground->SendPlaySpellVisualKit(MortarGroundVisualKit, delay, 0);
+                            ground->SendPlaySpellVisualKit(siegeMine ? SiegeMineGroundVisualKit : MortarGroundVisualKit, delay, 0);
                 });
             }
 
@@ -897,10 +1067,13 @@ public:
             else
             {
                 ++assaultWarnings;
-                Unit* cannon = me->GetVehicleKit() ? me->GetVehicleKit()->GetPassenger(0) : nullptr;
-                Unit* source = cannon ? cannon : me;
-                float const speed = std::max(1.0f, source->GetExactDist(&center) * 1000.0f / delay);
-                PlayVisual(SPELL_MORTAR_BARRAGE_MISSLE, center, source, speed);
+                if (showMissile)
+                {
+                    Unit* cannon = me->GetVehicleKit() ? me->GetVehicleKit()->GetPassenger(0) : nullptr;
+                    Unit* source = cannon ? cannon : me;
+                    float const speed = std::max(1.0f, source->GetExactDist(&center) * 1000.0f / delay);
+                    PlayVisual(SPELL_MORTAR_BARRAGE_MISSLE, center, source, speed);
+                }
             }
 
             mechanics.Schedule(Milliseconds(delay), group,
@@ -914,7 +1087,7 @@ public:
                 if (siegeMine)
                     PlayVisual(spell, center);
 
-                if (!siegeMine && mineSpawned && !carrier && InBlast(minePosition, center, radius + GroundMineRadius))
+                if (!siegeMine && mineSpawned && !carrier && InBlast(minePosition, center, MortarRadius))
                     return DetonateMine();
 
                 for (Player* player : Participants())
@@ -929,61 +1102,92 @@ public:
 
         void MortarVolley(Player const& target, Position const* park, Position const* escape, uint32 delay)
         {
+            bool const overlap = park && escape;
             Position const targetPosition = target.GetPosition();
             std::vector<Position> shots;
-            auto fits = [&](Position const& position)
+            shots.reserve(MortarShotsPerVolley);
+            auto addShot = [&](Position position)
             {
-                if ((park && position.GetExactDist2d(park) <= MortarRadius + MineClearance) ||
-                    (escape && position.GetExactDist2d(escape) <= MortarRadius + MineClearance))
+                if (!FindFloor(position) || (overlap &&
+                    DistanceToMineRoute(position, *park, *escape) <= MortarRadius + MineClearance))
                     return false;
                 for (Position const& shot : shots)
-                    if (position.GetExactDist2d(&shot) < MortarRadius * 1.6f)
+                    if (position.GetExactDist2d(&shot) < MortarRadius * 2.0f)
                         return false;
+                shots.push_back(position);
                 return true;
             };
 
-            Position targeted = targetPosition;
-            if (FindFloor(targeted) && fits(targeted))
-                shots.push_back(targeted);
-            for (uint32 attempt = 0; attempt < 22 && shots.size() < 3; ++attempt)
+            addShot(targetPosition);
+            for (uint32 attempt = 0; attempt < 16 && shots.empty(); ++attempt)
+                addShot(Offset(targetPosition, frand(0.0f, 4.0f * HalfPi), frand(4.0f, 9.0f)));
+
+            auto addRandomShot = [&](Position const& center, float minDistance, float maxDistance)
             {
-                Position location = Offset(targetPosition, frand(0.0f, 4.0f * HalfPi), frand(8.0f, 32.0f));
-                if (FindFloor(location) && fits(location) && target.IsWithinLOS(location.GetPositionX(),
-                    location.GetPositionY(), location.GetPositionZ() + 1.0f))
-                    shots.push_back(location);
+                for (uint32 attempt = 0; attempt < 24; ++attempt)
+                {
+                    float const distance = std::sqrt(frand(minDistance * minDistance, maxDistance * maxDistance));
+                    if (addShot(Offset(center, frand(0.0f, 4.0f * HalfPi), distance)))
+                        return true;
+                }
+                return false;
+            };
+
+            // Put a second circle near the player before spreading the rest across the arena.
+            if (!shots.empty())
+                addRandomShot(targetPosition, MortarRadius * 2.0f, MortarRadius * 2.8f);
+
+            float const ringStart = ArenaFloorRadius * 0.60f;
+            for (uint32 shot = 2; shot < MortarShotsPerVolley; shot += 2)
+            {
+                addRandomShot(arena, ringStart, ArenaFloorRadius);
+                addRandomShot(arena, 0.0f, ringStart);
             }
+            while (shots.size() < MortarShotsPerVolley)
+            {
+                if (!addRandomShot(arena, 0.0f, ArenaFloorRadius))
+                    break;
+            }
+
+            // Every shot still displays its ground warning and lands on the original schedule.
             for (std::size_t i = 0; i < shots.size(); ++i)
-                WarnBlast(shots[i], delay + uint32(i) * 220, false);
+                WarnBlast(shots[i], delay + uint32(i) * MortarStaggerTime, false, !overlap || i < OverlapMortarMissileCount);
         }
 
         std::optional<std::pair<Position, Position>> FindMineRoute(Player& target, Position const& origin)
         {
             Position const start = target.GetPosition();
             float const heading = origin.GetAngle(&start);
-            for (float turn : {HalfPi, -HalfPi, 0.65f, -0.65f, 2.4f, -2.4f, 0.0f, 2.0f * HalfPi})
+            for (float distance : {13.0f, 9.0f})
             {
-                Position park = target.GetFirstCollisionPosition(9.0f, heading + turn - target.GetOrientation());
-                if (park.GetExactDist2d(&start) >= 7.5f && FindFloor(park))
-                    if (auto route = FindMineExit(target, origin, park))
-                        return route;
+                for (float turn : {HalfPi, -HalfPi, 0.65f, -0.65f, 2.4f, -2.4f, 0.0f, 2.0f * HalfPi})
+                {
+                    Position park = target.GetFirstCollisionPosition(distance, heading + turn - target.GetOrientation());
+                    if (park.GetExactDist2d(&start) >= distance - 1.0f && FindFloor(park))
+                        if (auto route = FindMineExit(target, park))
+                            return route;
+                }
             }
 
             // In a corner, reserve the target's current position and omit the mortar aimed there.
             Position park = start;
             if (FindFloor(park))
-                return FindMineExit(target, origin, park);
+                return FindMineExit(target, park);
             return std::nullopt;
         }
 
-        std::optional<std::pair<Position, Position>> FindMineExit(Player const& target, Position const& origin, Position const& park)
+        std::optional<std::pair<Position, Position>> FindMineExit(Player const& target, Position const& park)
         {
-            float const radial = origin.GetAngle(&park);
-            for (float step : {HalfPi, -HalfPi, 2.15f, -2.15f})
+            // Walking along a ray heading puts the dropped mine behind the player, between the other two rays.
+            constexpr float escapeDistance = 6.0f;
+            for (float heading : TrackingAngles)
             {
-                Position escape = Offset(park, radial + step, 7.0f);
-                Position middle = Offset(park, radial + step, 3.5f);
-                if (!FindFloor(escape) || !FindFloor(middle) ||
-                    InTrackingLine(origin, origin.GetAngle(&escape), park, TrackingLineLength(origin, escape), MineClearance))
+                Position escape = Offset(park, heading, escapeDistance);
+                Position middle = Offset(park, heading, escapeDistance * 0.5f);
+                if (!FindFloor(escape) || !FindFloor(middle))
+                    continue;
+                if (std::any_of(TrackingAngles.begin(), TrackingAngles.end(), [&escape, &park](float angle)
+                    { return InTrackingLine(escape, angle, park, LineRange, MineClearance); }))
                     continue;
                 if (me->GetMap()->isInLineOfSight(park.GetPositionX(), park.GetPositionY(), park.GetPositionZ() + 1.0f,
                     escape.GetPositionX(), escape.GetPositionY(), escape.GetPositionZ() + 1.0f,
@@ -993,97 +1197,150 @@ public:
             return std::nullopt;
         }
 
-        void ClearLineSegments(std::size_t keep = 0)
+        void ClearTrackingMarker(ObjectGuid guid)
         {
-            while (lineSegments.size() > keep)
-            {
-                if (Creature* marker = ObjectAccessor::GetCreature(*me, lineSegments.back()))
-                {
-                    marker->DestroyForNearbyPlayers();
-                    marker->DespawnOrUnsummon();
-                }
-                lineSegments.pop_back();
-            }
+            if (Creature* marker = ObjectAccessor::GetCreature(*me, guid))
+                marker->DespawnOrUnsummon();
         }
 
-        void DrawTrackingLine(Position const& origin, Player const& target)
+        void ClearTrackingRays()
         {
-            float angle = origin.GetAngle(&target);
-            if (!lineSegments.empty())
+            trackingTarget.Clear();
+            for (TrackingRay& ray : trackingRays)
             {
-                float const previousAngle = lineEnd.GetOrientation();
-                float const turn = std::remainder(angle - previousAngle, 4.0f * HalfPi);
-                angle = previousAngle + turn * LineTurnBlend;
+                for (TrackingPanel const& panel : ray.panels)
+                    ClearTrackingMarker(panel.guid);
+                ClearTrackingMarker(ray.wave);
+                ray = {};
             }
-            float const length = TrackingLineLength(origin, target);
-            Position const end = Offset(origin, angle, length);
-            if (!lineSegments.empty() && lineEnd.GetExactDist2d(&end) < LineUpdateDistance)
+            trackingVictims.clear();
+        }
+
+        bool HasTrackingRays() const
+        {
+            return std::any_of(trackingRays.begin(), trackingRays.end(), [](TrackingRay const& ray) { return ray.activePanels != 0; });
+        }
+
+        Creature* PlaceTrackingMarker(ObjectGuid guid, Position const& center, uint32 display)
+        {
+            if (Creature* marker = ObjectAccessor::GetCreature(*me, guid); marker && !marker->IsDestroyedObject())
+            {
+                if (marker->GetPosition().GetExactDist(center) >= 0.01f)
+                    marker->NearTeleportTo(center.GetPositionX(), center.GetPositionY(), center.GetPositionZ(), center.GetOrientation());
+                return marker;
+            }
+
+            Creature* marker = me->SummonCreature(LineMarkerEntry, center, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(LineMarkerLifetime));
+            if (!marker)
+                return nullptr;
+
+            marker->SetReactState(REACT_PASSIVE);
+            marker->SetIsCombatDisallowed(true);
+            marker->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_PACIFIED);
+            if (marker->GetDisplayId() != display)
+                marker->SetDisplayId(display);
+            return marker;
+        }
+
+        void UpdateTrackingFollow(uint32 diff)
+        {
+            if (!trackingTarget)
                 return;
 
-            std::size_t used = 0;
-            for (float distance = 0.0f; distance < length; distance += LineSegmentLength)
+            if (diff < lineFollowTimer)
             {
-                Position center = Offset(origin, angle, distance + 0.5f * LineSegmentLength);
-                if (!FindFloor(center))
-                    continue;
-
-                Creature* marker = used < lineSegments.size() ? ObjectAccessor::GetCreature(*me, lineSegments[used]) : nullptr;
-                if (marker && !marker->IsDestroyedObject())
-                {
-                    marker->NearTeleportTo(center.GetPositionX(), center.GetPositionY(), center.GetPositionZ(), center.GetOrientation());
-                }
-                else
-                {
-                    marker = me->SummonCreature(LineMarkerEntry, center, TEMPSUMMON_TIMED_DESPAWN, Milliseconds(LineMarkerLifetime));
-                    if (!marker)
-                        continue;
-
-                    marker->SetReactState(REACT_PASSIVE);
-                    marker->SetIsCombatDisallowed(true);
-                    marker->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_PACIFIED);
-                }
-
-                if (used == lineSegments.size())
-                    lineSegments.push_back(marker->GetGUID());
-                else
-                    lineSegments[used] = marker->GetGUID();
-                ++used;
+                lineFollowTimer -= diff;
+                return;
             }
 
-            ClearLineSegments(used);
-            lineEnd = end;
+            // Sample once per AI tick, even if the map update was delayed.
+            lineFollowTimer = LineFollowInterval;
+            if (Player* marked = ObjectAccessor::GetPlayer(*me, trackingTarget); marked && IsParticipant(*marked))
+                DrawTrackingRays(*marked, false);
+            else
+                trackingTarget.Clear();
         }
 
-        bool IsInDrawnLine(Position const& position, float padding = 0.0f) const
+        void DrawTrackingRays(Player const& target, bool exact)
         {
-            return std::any_of(lineSegments.begin(), lineSegments.end(), [this, &position, padding](ObjectGuid guid)
-            {
-                Creature const* marker = ObjectAccessor::GetCreature(*me, guid);
-                if (!marker || marker->IsDestroyedObject())
-                    return false;
+            Position origin = target.GetPosition();
+            if (!exact && HasTrackingRays() && trackingOrigin.GetExactDist2d(&origin) < LineUpdateDistance)
+                return;
 
-                float const angle = marker->GetOrientation();
-                Position const start = Offset(marker->GetPosition(), angle, -0.5f * LineSegmentLength);
-                return InTrackingLine(start, angle, position, LineSegmentLength, padding);
-            });
+            trackingOrigin = origin;
+
+            for (std::size_t index = 0; index < trackingRays.size(); ++index)
+            {
+                TrackingRay& ray = trackingRays[index];
+                std::size_t used = 0;
+                while (used < ray.panels.size())
+                {
+                    Position center = Offset(trackingOrigin, TrackingAngles[index], LineSegmentLength * (used + 0.5f));
+                    if (!FindFloor(center))
+                        break;
+
+                    TrackingPanel& panel = ray.panels[used];
+                    Creature* marker = PlaceTrackingMarker(panel.guid, center, LineMarkerDisplay);
+                    if (!marker)
+                        break;
+
+                    if (used >= ray.activePanels && panel.guid == marker->GetGUID())
+                        marker->SetObjectScale(marker->GetCreatureTemplate()->scale);
+
+                    panel = {marker->GetGUID(), center};
+                    ++used;
+                }
+
+                // Keep clipped panels loaded so crossing the edge does not destroy and recreate them.
+                for (std::size_t hidden = used; hidden < ray.activePanels; ++hidden)
+                    if (Creature* marker = ObjectAccessor::GetCreature(*me, ray.panels[hidden].guid))
+                        marker->SetObjectScale(HiddenLinePanelScale);
+                ray.activePanels = used;
+            }
+        }
+
+        bool IsInTrackingWave(Position const& position, float from, float to, float padding = 0.0f) const
+        {
+            for (std::size_t index = 0; index < trackingRays.size(); ++index)
+            {
+                float const angle = TrackingAngles[index];
+                float const forward = (position.GetPositionX() - trackingOrigin.GetPositionX()) * std::cos(angle) +
+                    (position.GetPositionY() - trackingOrigin.GetPositionY()) * std::sin(angle);
+                if (forward < from - padding || forward > to + padding)
+                    continue;
+
+                TrackingRay const& ray = trackingRays[index];
+                for (std::size_t panelIndex = 0; panelIndex < ray.activePanels; ++panelIndex)
+                {
+                    TrackingPanel const& panel = ray.panels[panelIndex];
+                    if (Creature const* marker = ObjectAccessor::GetCreature(*me, panel.guid); marker && !marker->IsDestroyedObject())
+                    {
+                        Position const start = Offset(panel.center, angle, -0.5f * LineSegmentLength);
+                        if (InTrackingLine(start, angle, position, LineSegmentLength, padding))
+                            return true;
+                    }
+                }
+            }
+            return false;
         }
 
         void StartTrackingSalvo(bool overlap)
         {
             uint32 const phaseDuration = siege ? SiegeTime : AssaultTime;
-            if (assaultWarnings || !lineSegments.empty() || phaseElapsed + LineChaseTime >= phaseDuration)
+            if (assaultWarnings || HasTrackingRays() || phaseElapsed + LineChaseTime >= phaseDuration)
                 return;
 
             CreatureTemplate const* marker = sObjectMgr->GetCreatureTemplate(LineMarkerEntry);
             CreatureModel const* model = marker ? marker->GetFirstValidModel() : nullptr;
             if (!model || model->CreatureDisplayID != LineMarkerDisplay || !sObjectMgr->GetCreatureModelInfo(LineMarkerDisplay) ||
-                !sCreatureDisplayInfoStore.LookupEntry(LineMarkerDisplay))
+                !sCreatureDisplayInfoStore.LookupEntry(LineMarkerDisplay) || !sObjectMgr->GetCreatureModelInfo(TrackingWaveDisplay) ||
+                !sCreatureDisplayInfoStore.LookupEntry(TrackingWaveDisplay))
             {
                 if (!lineModelWarningSent)
                 {
                     lineModelWarningSent = true;
-                    Announce("Tracking Laser disabled: install the line model DBCs and world SQL.");
-                    TC_LOG_ERROR("server", "[Iron Juggernaut] Tracking Laser: missing marker display %u.", LineMarkerDisplay);
+                    Announce("Tracking Rocket disabled: install the line and wave model DBCs and world SQL.");
+                    TC_LOG_ERROR("server", "[Iron Juggernaut] Tracking Rocket: missing marker displays %u or %u.", LineMarkerDisplay, TrackingWaveDisplay);
                 }
                 return;
             }
@@ -1094,51 +1351,61 @@ public:
             if (!target)
                 return;
 
-            Position const origin = me->GetPosition();
-            DrawTrackingLine(origin, *target);
-            if (lineSegments.empty())
+            DrawTrackingRays(*target, true);
+            if (!HasTrackingRays())
                 return;
 
             if (!siege)
-            {
-                me->GetMotionMaster()->Remove(CHASE_MOTION_TYPE, MOTION_SLOT_ACTIVE);
                 SetStationary(true);
-            }
 
-            target->GetSession()->SendNotification("Tracking Laser in %u sec! Put the mine down in a clear spot, then move the line away from it.",
+            target->GetSession()->SendNotification("Tracking Rocket in %u sec! Drop the mine in a clear spot and keep it between the three lines.",
                 LineWarningTime / IN_MILLISECONDS);
             if (overlap)
-                if (auto route = FindMineRoute(*target, origin))
+            {
+                if (auto route = FindMineRoute(*target, me->GetPosition()))
                 {
                     auto const& [park, escape] = *route;
-                    MortarVolley(*target, &park, &escape, MortarFlightTime + 200);
+                    TC_LOG_INFO("server", "[Iron Juggernaut] Tracking Rocket overlap: warnings at %u ms in assault.", phaseElapsed);
+                    MortarVolley(*target, &park, &escape, LineWarningTime - MortarStaggerTime);
                 }
+                else
+                    overlap = false;
+            }
 
             uint32 const group = siege ? SiegeTasks : AssaultTasks;
             ObjectGuid const guid = target->GetGUID();
-            mechanics.Schedule(Milliseconds(LineUpdateTime), group, [this, origin, guid](TaskContext context)
-            {
-                Player* marked = ObjectAccessor::GetPlayer(*me, guid);
-                if (wipeTriggered || !marked || !IsParticipant(*marked))
-                    return;
+            trackingTarget = guid;
+            lineFollowTimer = LineFollowInterval;
 
-                DrawTrackingLine(origin, *marked);
-                if ((context.GetRepeatCounter() + 2) * LineUpdateTime <= LineWarningTime - LineLockTime)
-                    context.Repeat(Milliseconds(LineUpdateTime));
-            });
-
-            mechanics.Schedule(Milliseconds(LineWarningTime), group, [this, guid](TaskContext)
+            mechanics.Schedule(Milliseconds(LineWarningTime - RocketFlightTime), group, [this, guid, overlap](TaskContext)
             {
-                if (wipeTriggered || lineSegments.empty())
+                if (wipeTriggered)
                     return;
 
                 if (Player* marked = ObjectAccessor::GetPlayer(*me, guid))
                     if (IsParticipant(*marked))
-                        ResolveTrackingLine(*marked);
+                        LaunchTrackingRocket(*marked, overlap);
             });
-            mechanics.Schedule(Milliseconds(LineWarningTime + 250), group, [this](TaskContext)
+
+            mechanics.Schedule(Milliseconds(LineWarningTime), group, [this, guid, group, overlap](TaskContext)
             {
-                ClearLineSegments();
+                trackingTarget.Clear();
+                if (wipeTriggered)
+                    return;
+
+                if (Player* marked = ObjectAccessor::GetPlayer(*me, guid))
+                    if (IsParticipant(*marked))
+                    {
+                        if (overlap)
+                            TC_LOG_INFO("server", "[Iron Juggernaut] Tracking Rocket overlap: impact at %u ms in assault.", phaseElapsed);
+                        ResolveTrackingRocket(*marked, group);
+                    }
+            });
+
+            constexpr uint32 waveTravelTime = uint32(LineRange / WaveDistancePerUpdate) * WaveUpdateInterval;
+            mechanics.Schedule(Milliseconds(LineWarningTime + waveTravelTime + 100), group, [this](TaskContext)
+            {
+                ClearTrackingRays();
             });
 
             if (!siege)
@@ -1151,45 +1418,127 @@ public:
             }
         }
 
-        void ResolveTrackingLine(Player& marked)
+        void LaunchTrackingRocket(Player const& target, bool overlap)
         {
-            if (mineSpawned && !carrier && IsInDrawnLine(minePosition, GroundMineRadius))
+            SpellInfo const* rocket = sSpellMgr->GetSpellInfo(TrackingRocketVisualSpell, me->GetMap()->GetDifficulty());
+            if (!rocket || !rocket->SpellVisual[0])
+                return;
+
+            Unit* cannon = !overlap && me->GetVehicleKit() ? me->GetVehicleKit()->GetPassenger(0) : nullptr;
+            Unit* source = cannon ? cannon : me;
+            float const speed = std::max(1.0f, source->GetExactDist(&target) * 1000.0f / RocketFlightTime);
+            source->SendPlaySpellVisual(rocket->SpellVisual[0], target.GetGUID(), speed);
+            if (overlap)
+                TC_LOG_INFO("server", "[Iron Juggernaut] Tracking Rocket overlap: missile visual sent at %u ms in assault.", phaseElapsed);
+        }
+
+        void HitWithTrackingSalvo(Player& player)
+        {
+            SpellInfo const* spell = sSpellMgr->GetSpellInfo(TrackingRocketDamageSpell);
+            if (!spell)
             {
-                TC_LOG_INFO("server", "[Iron Juggernaut] Tracking Laser: hit the mine on the ground.");
+                TC_LOG_ERROR("server", "[Iron Juggernaut] Tracking Rocket: missing damage spell %u.", TrackingRocketDamageSpell);
+                return;
+            }
+
+            if (me->IsWithinCombatRange(&player, me->GetSpellMaxRangeForTarget(&player, spell)))
+                me->CastCustomSpell(TrackingRocketDamageSpell, SPELLVALUE_BASE_POINT0, LineDamage, &player, true);
+            else
+                Hurt(player, TrackingRocketDamageSpell, LineDamage);
+        }
+
+        void DrawTrackingWaves(float to)
+        {
+            for (std::size_t index = 0; index < trackingRays.size(); ++index)
+            {
+                TrackingRay& ray = trackingRays[index];
+                float const rayLength = ray.activePanels * LineSegmentLength;
+                if (rayLength == 0.0f || to > rayLength)
+                {
+                    ClearTrackingMarker(ray.wave);
+                    ray.wave.Clear();
+                    continue;
+                }
+
+                float const distance = std::clamp(to - WaveHalfLength, 0.0f, rayLength - WaveHalfLength);
+                Position center = Offset(trackingOrigin, TrackingAngles[index], distance);
+                if (FindFloor(center))
+                {
+                    Creature* marker = PlaceTrackingMarker(ray.wave, center, TrackingWaveDisplay);
+                    ray.wave = marker ? marker->GetGUID() : ObjectGuid::Empty;
+                }
+            }
+        }
+
+        void HitWithTrackingWaves(float from, float to)
+        {
+            if (mineSpawned && !carrier && IsInTrackingWave(minePosition, from, to, GroundMineRadius))
+            {
+                TC_LOG_INFO("server", "[Iron Juggernaut] Tracking Rocket: a wave hit the mine on the ground.");
                 mineDetonationPending = true;
                 return;
             }
 
-            SpellInfo const* damageSpell = sSpellMgr->GetSpellInfo(TrackingLaserDamageSpell);
-            if (!damageSpell)
-            {
-                TC_LOG_ERROR("server", "[Iron Juggernaut] Tracking Laser: missing damage spell %u.", TrackingLaserDamageSpell);
-                return;
-            }
-
-            TC_LOG_INFO("server", "[Iron Juggernaut] Tracking Laser: applying damage (%s).", carrier ? "mine carried" : "no carrier");
             for (Player* player : Participants())
             {
-                if (player == &marked || IsInDrawnLine(*player))
-                {
-                    if (me->IsWithinCombatRange(player, me->GetSpellMaxRangeForTarget(player, damageSpell)))
-                        me->CastCustomSpell(TrackingLaserDamageSpell, SPELLVALUE_BASE_POINT0, LineDamage, player, true);
-                    else
-                        Hurt(*player, TrackingLaserDamageSpell, LineDamage);
-                }
-                if (wipeTriggered)
+                ObjectGuid const guid = player->GetGUID();
+                if (std::find(trackingVictims.begin(), trackingVictims.end(), guid) != trackingVictims.end() ||
+                    !IsInTrackingWave(*player, from, to))
+                    continue;
+
+                trackingVictims.push_back(guid);
+                HitWithTrackingSalvo(*player);
+                if (wipeTriggered || mineDetonationPending)
                     break;
             }
-            TC_LOG_INFO("server", "[Iron Juggernaut] Tracking Laser: damage resolved (detonation pending: %s).",
-                mineDetonationPending ? "yes" : "no");
+        }
+
+        void ResolveTrackingRocket(Player& marked, uint32 group)
+        {
+            DrawTrackingRays(marked, true);
+            trackingVictims.push_back(marked.GetGUID());
+            HitWithTrackingSalvo(marked);
+            if (mineDetonationPending || wipeTriggered || !HasTrackingRays())
+                return;
+
+            DrawTrackingWaves(0.0f);
+            HitWithTrackingWaves(0.0f, 0.0f);
+            mechanics.Schedule(Milliseconds(WaveUpdateInterval), group, [this](TaskContext context)
+            {
+                if (wipeTriggered || mineDetonationPending)
+                    return;
+
+                float const from = context.GetRepeatCounter() * WaveDistancePerUpdate;
+                float const to = std::min(LineRange, from + WaveDistancePerUpdate);
+                // Update the wave visuals every other step. Damage still checks each swept segment.
+                if (context.GetRepeatCounter() % 2 == 1)
+                    DrawTrackingWaves(to);
+                HitWithTrackingWaves(from, to);
+                if (to < LineRange && !mineDetonationPending && !wipeTriggered)
+                    context.Repeat(Milliseconds(WaveUpdateInterval));
+            });
         }
 
         void ShockPulse()
         {
             Announce("Shock Pulse: the cutter laser follows the knockback.");
             PlayVisual(SPELL_SHOCK_PULSE, *me);
+            float const flightTime = 2.0f * ShockPulseVerticalSpeed / float(Movement::gravity);
             for (Player* player : Participants())
-                player->KnockbackFrom(me->GetPositionX(), me->GetPositionY(), 13.0f, 5.0f);
+            {
+                Position const start = player->GetPosition();
+                float sinHeading, cosHeading;
+                start.GetSinCos(me->GetPositionX(), me->GetPositionY(), sinHeading, cosHeading);
+
+                // Shorten the push near the arena boundary so players can land inside it.
+                float const x = start.GetPositionX() - arena.GetPositionX();
+                float const y = start.GetPositionY() - arena.GetPositionY();
+                float const along = x * cosHeading + y * sinHeading;
+                float const discriminant = along * along + ArenaFloorRadius * ArenaFloorRadius - (x * x + y * y);
+                float const maxDistance = std::max(0.0f, std::sqrt(std::max(0.0f, discriminant)) - along);
+                float const speed = std::min(ShockPulseHorizontalSpeed, maxDistance / flightTime);
+                player->KnockbackFrom(me->GetPositionX(), me->GetPositionY(), speed, ShockPulseVerticalSpeed);
+            }
         }
 
         void StartCutterLaser(Player& target)
@@ -1279,6 +1628,34 @@ class spell_juggernaut_drop_volatile_mine : public SpellScript
     }
 };
 
+class spell_juggernaut_pick_up_volatile_mine : public SpellScript
+{
+    PrepareSpellScript(spell_juggernaut_pick_up_volatile_mine);
+
+    SpellCastResult CheckMine()
+    {
+        if (Player* player = GetCaster()->ToPlayer())
+            if (auto* boss = GetIronJuggernaut(*player))
+                if (boss->CanPickUpMineWithAction(*player))
+                    return SPELL_CAST_OK;
+
+        return SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW;
+    }
+
+    void PickUp(SpellEffIndex /*effectIndex*/)
+    {
+        if (Player* player = GetHitPlayer())
+            if (auto* boss = GetIronJuggernaut(*player))
+                boss->QueueMinePickup(*player);
+    }
+
+    void Register() override
+    {
+        OnCheckCast += SpellCheckCastFn(spell_juggernaut_pick_up_volatile_mine::CheckMine);
+        OnEffectHitTarget += SpellEffectFn(spell_juggernaut_pick_up_volatile_mine::PickUp, EFFECT_0, SPELL_EFFECT_DUMMY);
+    }
+};
+
 class juggernaut_mine_player final : public PlayerScript
 {
 public:
@@ -1286,9 +1663,9 @@ public:
 
     void OnLogout(Player* player) override
     {
-        if (player->IsInWorld() && player->HasSpell(DropMineSpell))
+        if (player->IsInWorld() && (player->HasSpell(DropMineSpell) || player->HasSpell(PickUpMineSpell)))
             if (auto* boss = GetIronJuggernaut(*player))
-                boss->DropMineOnLogout(*player);
+                boss->HandleMineLogout(*player);
     }
 };
 
@@ -2539,6 +2916,7 @@ void AddSC_iron_juggernaut()
     new juggernaut_mine_damage();
     new creature_script<npc_juggernaut_volatile_mine>("npc_juggernaut_volatile_mine");
     new spell_script<spell_juggernaut_drop_volatile_mine>("spell_juggernaut_drop_volatile_mine");
+    new spell_script<spell_juggernaut_pick_up_volatile_mine>("spell_juggernaut_pick_up_volatile_mine");
     new creature_script<npc_crawler_mine>("npc_crawler_mine");
     new creature_script<npc_borer_drill>("npc_borer_drill");
     new creature_script<npc_juggernaut_explosive_tar>("npc_juggernaut_explosive_tar");

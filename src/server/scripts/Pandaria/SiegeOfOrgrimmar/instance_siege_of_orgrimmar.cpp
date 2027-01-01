@@ -21,6 +21,20 @@
 #include "siege_of_orgrimmar.h"
 #include "Group.h"
 #include "LFGMgr.h"
+#include <set>
+
+namespace
+{
+    enum ZaelaBeachText : uint8
+    {
+        ZAELA_LANDFALL_INTRO = 0,
+        ZAELA_BEACH_REINFORCEMENTS = 1,
+        ZAELA_LANDFALL_COMPLETE = 2,
+    };
+
+    constexpr uint32 GalakrasBeachCannonCount = 7;
+    constexpr uint32 GalakrasBeachRetreatTime = 4 * IN_MILLISECONDS;
+}
 
 static std::vector<DoorData> const doorData =
 {
@@ -70,6 +84,8 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
             std::vector<ObjectGuid> leverGUIDs;
             std::vector<ObjectGuid> garroshOutroGUIDs;
             std::vector<ObjectGuid> galakrasIntruderGUIDs;
+            std::set<ObjectGuid> galakrasBeachTrashGUIDs;
+            std::set<uint32> destroyedBeachCannons;
             std::vector<ObjectGuid> korkronBarrackGUIDs;
             std::vector<ObjectGuid> korkronPrisonerGUIDs;
             std::vector<ObjectGuid> theramoreCitizenGUIDs;
@@ -86,7 +102,11 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
             uint32 garroshHellscreamPreEvent;
             uint32 shamansTotemEvent;
             uint32 siegecrafterPreEvent;
+            uint32 galakrasBeachRetreatTimer;
             uint32 beachCannonsCount;
+            uint32 zaelaBeachTextTimer;
+            uint8 nextZaelaBeachText;
+            bool zaelaBeachOutroPending;
             uint32 aquaDefendersCount;
             uint32 aquaDefendersEvent;
             uint32 rescuePrisonersCount;
@@ -231,6 +251,8 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                 leverGUIDs.clear();
                 garroshOutroGUIDs.clear();
                 galakrasIntruderGUIDs.clear();
+                galakrasBeachTrashGUIDs.clear();
+                destroyedBeachCannons.clear();
                 korkronBarrackGUIDs.clear();
                 korkronPrisonerGUIDs.clear();
                 theramoreCitizenGUIDs.clear();
@@ -356,7 +378,11 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                 gunshipMainCannonGUID        = ObjectGuid::Empty;
                 starvedYetiThrashGUID        = ObjectGuid::Empty;
                 enragedMushanThrashGUID      = ObjectGuid::Empty;
+                galakrasBeachRetreatTimer     = 0;
                 beachCannonsCount            = 0;
+                zaelaBeachTextTimer           = 0;
+                nextZaelaBeachText            = ZAELA_LANDFALL_INTRO;
+                zaelaBeachOutroPending        = false;
                 aquaDefendersCount           = 0;
                 aquaDefendersEvent           = 0;
                 darkFarseerBarracksGUID      = ObjectGuid::Empty;
@@ -961,8 +987,24 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                     case NPC_MANIFESTATION_OF_RAGE:
                         creature->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
                         break;
+                    case NPC_DRAGONMAW_ELITE_GRUNT:
+                    case NPC_DRAGONMAW_FLAGBEATER:
+                    case NPC_DRAGONMAW_BONECRUSHER:
+                    case NPC_DRAGONMAW_CANNONEER:
+                    case NPC_DRAGONMAW_TIDAL_SHAMAN:
+                        if (!creature->GetDBTableGUIDLow())
+                            break;
+
+                        if (galakrasPreEvent == DONE || GetBossState(DATA_GALAKRAS) == DONE)
+                            HideGalakrasBeachCreature(creature);
+                        else
+                            galakrasBeachTrashGUIDs.insert(creature->GetGUID());
+                        break;
                     case NPC_BEACH_CANNON:
-                        if (!creature->IsAlive() && GetData(DATA_GALAKRAS_PRE_EVENT) != DONE)
+                        if (galakrasPreEvent == DONE || GetBossState(DATA_GALAKRAS) == DONE ||
+                            destroyedBeachCannons.count(creature->GetDBTableGUIDLow()))
+                            HideGalakrasBeachCreature(creature);
+                        else if (!creature->IsAlive())
                             creature->Respawn();
                         break;
                     case NPC_AQUEOUS_DEFENDER:
@@ -1010,8 +1052,129 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                     if (Creature* anguish = instance->GetCreature(GetGuidData(NPC_EMBODIED_ANGUISH)))
                         anguish->AI()->DoAction(2);
 
-                if (unit && unit->ToCreature() && unit->ToCreature()->GetEntry() == NPC_BEACH_CANNON)
-                    SetData(DATA_BEACH_CANNONS_COUNT, GetData(DATA_BEACH_CANNONS_COUNT) + 1);
+                Creature* cannon = unit ? unit->ToCreature() : nullptr;
+                if (!cannon || cannon->GetEntry() != NPC_BEACH_CANNON || galakrasPreEvent == DONE)
+                    return;
+
+                uint32 spawnId = cannon->GetDBTableGUIDLow();
+                if (!spawnId || destroyedBeachCannons.insert(spawnId).second)
+                    SetData(DATA_BEACH_CANNONS_COUNT, 0);
+            }
+
+            static void StopGalakrasBeachCombat(Creature* creature)
+            {
+                creature->SetReactState(REACT_PASSIVE);
+                creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_IMMUNE_TO_NPC);
+                creature->CombatStop(true);
+                creature->GetThreatManager().ClearAllThreat();
+            }
+
+            static void HideGalakrasBeachCreature(Creature* creature)
+            {
+                if (!creature->IsAlive())
+                {
+                    // Keep the corpse available for looting.
+                    creature->SetRespawnTime(WEEK);
+                    return;
+                }
+
+                StopGalakrasBeachCombat(creature);
+                creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE);
+                creature->StopMoving();
+                creature->GetMotionMaster()->MoveIdle();
+                creature->SetVisible(false);
+            }
+
+            void StartGalakrasBeachRetreat()
+            {
+                for (ObjectGuid guid : galakrasBeachTrashGUIDs)
+                {
+                    Creature* creature = instance->GetCreature(guid);
+                    if (!creature || !creature->IsAlive())
+                        continue;
+
+                    StopGalakrasBeachCombat(creature);
+                    creature->SetWalk(false);
+                    float angle = creature->GetAngle(&galakrasWavePoint[0]) - creature->GetOrientation();
+                    Position retreat = creature->GetFirstCollisionPosition(22.0f, angle);
+                    creature->GetMotionMaster()->MovePoint(0, retreat);
+                }
+
+                galakrasBeachRetreatTimer = GalakrasBeachRetreatTime;
+            }
+
+            bool HasPlayerOnGalakrasBeach() const
+            {
+                for (auto const& reference : instance->GetPlayers())
+                {
+                    Player const* player = reference.GetSource();
+                    if (player && player->IsAlive() &&
+                        player->GetPositionX() >= 1200.0f && player->GetPositionX() <= 1510.0f &&
+                        player->GetPositionY() >= -5075.0f && player->GetPositionY() <= -4830.0f &&
+                        player->GetPositionZ() >= -10.0f && player->GetPositionZ() <= 36.0f)
+                        return true;
+                }
+
+                return false;
+            }
+
+            bool PlayZaelaBeachText(uint8 text)
+            {
+                if (!instance->GetCreature(galakrasGUID))
+                    instance->LoadGrid(galakrasSpawnPoint.GetPositionX(), galakrasSpawnPoint.GetPositionY());
+
+                if (Creature* galakras = instance->GetCreature(galakrasGUID))
+                    galakras->setActive(true, ActiveFlags::ScriptPassive);
+
+                if (Creature* zaela = instance->GetCreature(zaelaGUID))
+                {
+                    zaela->AI()->TalkToMap(text);
+                    return true;
+                }
+
+                return false;
+            }
+
+            void Update(uint32 diff) override
+            {
+                if (galakrasBeachRetreatTimer)
+                {
+                    if (galakrasBeachRetreatTimer > diff)
+                        galakrasBeachRetreatTimer -= diff;
+                    else
+                    {
+                        galakrasBeachRetreatTimer = 0;
+                        for (ObjectGuid guid : galakrasBeachTrashGUIDs)
+                            if (Creature* creature = instance->GetCreature(guid))
+                                HideGalakrasBeachCreature(creature);
+
+                        galakrasBeachTrashGUIDs.clear();
+                    }
+                }
+
+                if (GetBossState(DATA_GALAKRAS) == DONE ||
+                    (!zaelaBeachOutroPending &&
+                        (galakrasPreEvent == DONE || nextZaelaBeachText > ZAELA_BEACH_REINFORCEMENTS)))
+                    return;
+
+                if (zaelaBeachTextTimer > diff)
+                {
+                    zaelaBeachTextTimer -= diff;
+                    return;
+                }
+
+                zaelaBeachTextTimer = IN_MILLISECONDS;
+
+                if (zaelaBeachOutroPending)
+                {
+                    if (PlayZaelaBeachText(ZAELA_LANDFALL_COMPLETE))
+                        zaelaBeachOutroPending = false;
+                }
+                else if (HasPlayerOnGalakrasBeach() && PlayZaelaBeachText(nextZaelaBeachText))
+                {
+                    ++nextZaelaBeachText;
+                    zaelaBeachTextTimer = 17 * IN_MILLISECONDS;
+                }
             }
 
             void OnGameObjectCreate(GameObject* go) override 
@@ -1295,6 +1458,9 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                     case DATA_GALAKRAS:
                         if (state == DONE)
                         {
+                            if (Creature* galakras = instance->GetCreature(galakrasGUID))
+                                galakras->setActive(false, ActiveFlags::ScriptPassive);
+
                             for (auto&& itr : korkronSniperGUIDs)
                                 if (Creature* korkronSniper = instance->GetCreature(itr))
                                     korkronSniper->DespawnOrUnsummon();
@@ -1425,9 +1591,9 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                             jaina->AI()->DoAction(ACTION_START_INTRO);
                         break;
                     case DATA_GALAKRAS_PRE_EVENT:
+                    {
+                        bool completedNow = galakrasPreEvent != DONE && data == DONE;
                         galakrasPreEvent = data;
-                        /*DoUpdateWorldState(WORLDSTATE_CANNONS_REMAINING, 1);
-                        DoUpdateWorldState(WORLDSTATE_CANNONS_REMAINING_COUNT, 7);*/
 
                         // Allow to start encounter
                         if (galakrasPreEvent == DONE)
@@ -1439,6 +1605,9 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                                     if (teamInInstance == ALLIANCE && (intruder->GetEntry() == NPC_ARCHMAGE_AETHAS_SUNREAVER || intruder->GetEntry() == NPC_LORTHEMAR_THERON || intruder->GetEntry() == NPC_LADY_SYLVANAS_WINDRUNNER))
                                         continue;
 
+                                    if (teamInInstance == HORDE && (intruder->GetEntry() == NPC_KING_VARIAN_WRYNN || intruder->GetEntry() == NPC_LADY_JAINA_PROUDMOORE || intruder->GetEntry() == NPC_VEREESA_WINDRUNNER))
+                                        continue;
+
                                     intruder->SetVisible(true);
                                     intruder->CastSpell(intruder, SPELL_SIMPLE_TELEPORT, true);
                                 }
@@ -1446,7 +1615,16 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                         }
 
                         SaveToDB();
+
+                        if (completedNow)
+                        {
+                            StartGalakrasBeachRetreat();
+                            zaelaBeachOutroPending = true;
+                            zaelaBeachTextTimer = 0;
+                        }
+
                         break;
+                    }
                     case DATA_IRON_JUGGERNAUT_PAST_EVENT:
                         ironJuggernautPastEvent = data;
                         break;
@@ -1463,7 +1641,7 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                         garroshHellscreamPreEvent = data;
                         break;
                     case DATA_BEACH_CANNONS_COUNT:
-                        if (++beachCannonsCount > 6 && GetData(DATA_GALAKRAS_PRE_EVENT) != DONE)
+                        if (galakrasPreEvent != DONE && ++beachCannonsCount >= GalakrasBeachCannonCount)
                             SetData(DATA_GALAKRAS_PRE_EVENT, DONE);
                         break;
                     case DATA_AQUEOUS_DEFENDERS_FALLEN_COUNT:
@@ -1528,6 +1706,8 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                         return shaofPridePastEvent;
                     case DATA_GALAKRAS_PRE_EVENT:
                         return galakrasPreEvent;
+                    case DATA_BEACH_CANNONS_COUNT:
+                        return beachCannonsCount;
                     case DATA_IRON_JUGGERNAUT_PAST_EVENT:
                         return ironJuggernautPastEvent;
                     case DATA_THOK_BLOODTHIRSTY_PRE_EVENT:
