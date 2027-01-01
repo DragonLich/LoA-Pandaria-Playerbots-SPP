@@ -51,6 +51,7 @@ const Position aysaJiPath                = { 1538.95f, -4406.34f,   18.33f, 0.07
 const Position ironJugernaunRelocate     = { 1328.14f, -4383.77f,   26.11f, 3.73f }; // after first wipe
 const Position immerseusPuddleEvent      = { 1440.93f,   719.30f,  245.93f, 4.71f };
 const Position galakrasFlyPoint          = { 1409.35f, -4822.68f,   97.50f, 5.00f };
+const Position galakrasSpawnPoint        = { 1391.88f, -4770.86f,   67.59f };
 const Position norushenShaRoom           = { 759.13f,   1060.50f,  356.07f, 1.76f };
 const Position cagePrisonerLeavePos      = { 1573.47f, -4354.36f,   20.96f, 4.03f };
 const Position jailerEntrancePos         = { 1290.97f, -5053.41f, -291.00f, 3.80f };

@@ -15,8 +15,14 @@
 * with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include "GridObject.h"
+#include "AreaTrigger.h"
+#include "MapReference.h"
+#include "Player.h"
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
+#include "ScriptedGossip.h"
+#include "WorldSession.h"
 #include "siege_of_orgrimmar.h"
 #include "Vehicle.h"
 
@@ -91,7 +97,6 @@ enum Spells
     SPELL_DRAKE_FIRE_EFF                       = 148560,
     SPELL_DRAKE_FIRE_SELECTOR                  = 148351,
     SPELL_BOMBARD                              = 148302,
-    SPELL_BOMBARD_EFF                          = 148311,
     SPELL_SHADOW_STALK                         = 146864,
     SPELL_SHADOW_ASSAULT                       = 146868,
     SPELL_SHADOW_ASSAULT_EFF                   = 146872,
@@ -124,6 +129,9 @@ enum Events
     EVENT_SIEGE_TOWER,
     EVENT_SECOND_PHASE,
     EVENT_SUMMON_TOWER_GRUNT,
+    EVENT_SOLO_WAVE,
+    EVENT_SOLO_ORB_WARNING,
+    EVENT_SOLO_ORB_LAUNCH,
 
     // Dragonmaw Defenders
     EVENT_SHATTERING_ROAR,
@@ -198,6 +206,36 @@ enum Actions
     ACTION_RECALL_EXPERT,
 };
 
+namespace
+{
+    bool CanStartGalakras(InstanceScript const* instance)
+    {
+        return instance && instance->GetData(DATA_GALAKRAS_PRE_EVENT) == DONE &&
+            instance->GetBossState(DATA_GALAKRAS) != IN_PROGRESS &&
+            instance->GetBossState(DATA_GALAKRAS) != DONE;
+    }
+
+    void StartGalakrasFromGossip(Creature* leader, InstanceScript* instance)
+    {
+        if (!CanStartGalakras(instance))
+            return;
+
+        Map* map = leader->GetMap();
+        Creature* galakras = map->GetCreature(instance->GetGuidData(DATA_GALAKRAS));
+        if (!galakras)
+        {
+            map->LoadGrid(galakrasSpawnPoint.GetPositionX(), galakrasSpawnPoint.GetPositionY());
+            galakras = map->GetCreature(instance->GetGuidData(DATA_GALAKRAS));
+        }
+
+        if (galakras && galakras->IsAlive())
+            galakras->AI()->DoAction(ACTION_START_INTRO);
+
+        if (CanStartGalakras(instance))
+            leader->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
+    }
+}
+
 enum TypeData
 {
     TYPE_SOUTH_TOWER,
@@ -209,6 +247,7 @@ enum TypeData
     TYPE_NORTH_TOWER_INFLUENCE,
     TYPE_NORTH_TOWER_INFLUENCE_COUNT,
     TYPE_AIR_CANNON_ACTIVE,
+    TYPE_SOLO_GALAKRAS,
 };
 
 const std::multimap<uint32, Position> invSouthTowerDefendersType =
@@ -239,7 +278,7 @@ const std::map<uint32, std::array<uint32, 6>> invWaveType =
     { 2, { NPC_DRAGONMAW_FLAMESLINGER,          NPC_DRAGONMAW_FLAMESLINGER,          NPC_GALAKRAS_DRAGONMAW_GRUNT,        NPC_GALAKRAS_DRAGONMAW_GRUNT,       NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   NPC_GALAKRAS_DRAGONMAW_TIDAL_SHAMAN } },
     { 3, { NPC_KORGRA_THE_SNAKE,                NPC_GALAKRAS_DRAGONMAW_EBON_STALKER, NPC_GALAKRAS_DRAGONMAW_EBON_STALKER, 0,                                  0,                                   0 } },
     { 4, { NPC_GALAKRAS_DRAGONMAW_PROTO_DRAKE,  NPC_GALAKRAS_DRAGONMAW_PROTO_DRAKE,  0,                                   0,                                  0,                                   0 } },
-    { 5, { NPC_HIGH_ENFORCER_THRANOK,           NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   NPC_GALAKRAS_DRAGONMAW_GRUNT,        NPC_GALAKRAS_DRAGONMAW_TIDAL_SHAMAN,                  0,                 0 } },
+    { 5, { NPC_HIGH_ENFORCER_THRANOK,           NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   NPC_GALAKRAS_DRAGONMAW_GRUNT,        0,                                  0,                                   0 } },
     { 6, { NPC_GALAKRAS_DRAGONMAW_BONECRUSHER,  NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   NPC_GALAKRAS_DRAGONMAW_GRUNT,        0,                                  0,                                   0 } },
     { 7, { NPC_GALAKRAS_DRAGONMAW_GRUNT,        NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   NPC_DRAGONMAW_FLAMESLINGER,          NPC_DRAGONMAW_FLAMESLINGER,         NPC_GALAKRAS_DRAGONMAW_TIDAL_SHAMAN, 0 } },
     { 8, { NPC_GALAKRAS_DRAGONMAW_TIDAL_SHAMAN, NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   NPC_GALAKRAS_DRAGONMAW_GRUNT,        NPC_GALAKRAS_DRAGONMAW_BONECRUSHER, 0,                                   0 } },
@@ -253,13 +292,42 @@ const std::map<uint32, std::array<uint32, 6>> invWaveTypeFlex =
     { 2, { NPC_DRAGONMAW_FLAMESLINGER,          NPC_DRAGONMAW_FLAMESLINGER,          0,        NPC_GALAKRAS_DRAGONMAW_GRUNT,       0,   NPC_GALAKRAS_DRAGONMAW_TIDAL_SHAMAN } },
     { 3, { NPC_KORGRA_THE_SNAKE,                NPC_GALAKRAS_DRAGONMAW_EBON_STALKER, 0, 0,                                  0,                                   0 } },
     { 4, { NPC_GALAKRAS_DRAGONMAW_PROTO_DRAKE,  NPC_GALAKRAS_DRAGONMAW_PROTO_DRAKE,  0,                                   0,                                  0,                                   0 } },
-    { 5, { NPC_HIGH_ENFORCER_THRANOK,           NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   0,        NPC_GALAKRAS_DRAGONMAW_TIDAL_SHAMAN,                  0,                 0 } },
+    { 5, { NPC_HIGH_ENFORCER_THRANOK,           NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   0,        0,                                  0,                                   0 } },
     { 6, { NPC_GALAKRAS_DRAGONMAW_BONECRUSHER,  NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   0,        0,                                  0,                                   0 } },
     { 7, { NPC_GALAKRAS_DRAGONMAW_GRUNT,        NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   NPC_DRAGONMAW_FLAMESLINGER,          0,         NPC_GALAKRAS_DRAGONMAW_TIDAL_SHAMAN, 0 } },
     { 8, { NPC_GALAKRAS_DRAGONMAW_TIDAL_SHAMAN, NPC_GALAKRAS_DRAGONMAW_FLAGBEARER,   NPC_GALAKRAS_DRAGONMAW_GRUNT,        0, 0,                                   0 } },
     { 9, { NPC_GALAKRAS_DRAGONMAW_PROTO_DRAKE,  NPC_GALAKRAS_DRAGONMAW_PROTO_DRAKE,  0,                                   0,                                  0,                                   0 } },
     // This is for the Flex Raid Up to < 15 players - On Flex we do not have the same amount of mobs spawan
 };
+
+namespace
+{
+    constexpr uint32 SoloOrbWarningTime = 2500;
+    constexpr int32 SoloOrbTravelTime = 1100;
+    constexpr float SoloOrbImpactRadius = 5.0f;
+    constexpr float SoloArenaRadius = 115.0f;
+    constexpr uint32 SoloGalakrasLandingPoint = 1;
+    constexpr uint32 DragonmawWarBanner = 73088;
+    constexpr uint32 DragonmawHealingTideTotem = 73094;
+    constexpr uint32 SoloWaveTrashMultiplier = 3;
+
+    constexpr std::array<uint32, 5> SoloGalakrasWave = {
+        NPC_HIGH_ENFORCER_THRANOK,
+        NPC_GALAKRAS_DRAGONMAW_FLAGBEARER, NPC_GALAKRAS_DRAGONMAW_GRUNT,
+        NPC_GALAKRAS_DRAGONMAW_GRUNT, NPC_GALAKRAS_DRAGONMAW_GRUNT,
+    };
+
+    bool IsGalakrasWaveTrash(uint32 entry)
+    {
+        return entry == NPC_GALAKRAS_DRAGONMAW_FLAGBEARER || entry == NPC_GALAKRAS_DRAGONMAW_GRUNT;
+    }
+
+    bool IsInGalakrasImpact(Player const& player, Position const& impact, float radius)
+    {
+        return player.IsAlive() && player.GetExactDist2d(&impact) <= radius &&
+            std::abs(player.GetPositionZ() - impact.GetPositionZ()) < 4.0f;
+    }
+}
 
 class boss_galakras : public CreatureScript
 {
@@ -268,10 +336,7 @@ class boss_galakras : public CreatureScript
 
         struct boss_galakrasAI : public BossAI
         {
-            boss_galakrasAI(Creature* creature) : BossAI(creature, DATA_GALAKRAS) 
-            {
-                hasPreEventDone = false;
-            }
+            boss_galakrasAI(Creature* creature) : BossAI(creature, DATA_GALAKRAS) { }
 
             EventMap berserkerEvents;
             Position pos;
@@ -286,11 +351,15 @@ class boss_galakras : public CreatureScript
             uint32 waveCounter;
             ObjectGuid flamesTargetGUID;
             bool hasEvade;
-            bool hasPreEventDone;
             bool hasHitByCannon;
+            ObjectGuid soloPlayer;
+            std::set<ObjectGuid> soloWave;
+            Position soloOrbDestination;
+            bool soloGrounded = false;
 
             void Reset() override
             {
+                ClearSoloGalakras();
                 _Reset();
 
                 events.Reset();
@@ -309,6 +378,7 @@ class boss_galakras : public CreatureScript
                 hasHitByCannon             = false;
 
                 me->GetMap()->SetWorldState(WORLDSTATE_IMMORTAL_VANGUARD, 1);
+                me->SetReactState(REACT_PASSIVE);
                 me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_PACIFIED);
                 me->SetAnimTier(AnimTier::Fly);
                 me->OverrideInhabitType(INHABIT_AIR);
@@ -334,30 +404,12 @@ class boss_galakras : public CreatureScript
 
                     context.Repeat(Milliseconds(me->GetSplineDuration()));
                 });
-
-                if (hasPreEventDone)
-                    return;
-
-                hasPreEventDone = true;
-
-                scheduler
-                    .Schedule(Milliseconds(2500), [this](TaskContext context)
-                {
-                    if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
-                        zaela->AI()->Talk(TALK_INTRO);
-                });
-
-                scheduler
-                    .Schedule(Milliseconds(19500), [this](TaskContext context)
-                {
-                    if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
-                        zaela->AI()->Talk(TALK_SPECIAL_1);
-                });
             }
 
             void JustEngagedWith(Unit* /*who*/) override
             {
-                _JustEngagedWith();
+                if (!_JustEngagedWith())
+                    return;
 
                 me->GetMotionMaster()->Clear();
                 scheduler.CancelAll();
@@ -371,7 +423,7 @@ class boss_galakras : public CreatureScript
                     context.Repeat(Milliseconds(me->GetSplineDuration()));
                 });
 
-                if (IsHeroic())
+                if (IsHeroic() && !soloPlayer)
                     berserkerEvents.ScheduleEvent(EVENT_SUMMON_TOWER_GRUNT, 6 * IN_MILLISECONDS);
             }
 
@@ -385,8 +437,42 @@ class boss_galakras : public CreatureScript
                 switch (actionId)
                 {
                     case ACTION_START_INTRO:
-                        if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
+                    {
+                        if (!CanStartGalakras(instance))
+                            break;
+
+                        if (me->GetMap()->GetPlayersCountExceptGMs() == 1)
+                        {
+                            Player* player = FindSoloParticipant();
+                            if (!player)
+                                break;
+
+                            soloPlayer = player->GetGUID();
+                        }
+
+                        me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED);
+                        me->SetInCombatWithZone();
+
+                        // The airborne boss cannot pick an online threat target while immune to players.
+                        if (!IsEngaged())
+                            if (Unit* participant = me->GetCombatManager().GetAnyTarget())
+                                EngagementStart(participant);
+
+                        if (instance->GetBossState(DATA_GALAKRAS) != IN_PROGRESS)
+                        {
+                            soloPlayer.Clear();
+                            me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED);
+                            break;
+                        }
+
+                        if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance->GetGuidData(NPC_ZAELA)))
                             zaela->AI()->Talk(TALK_SPECIAL_3);
+
+                        if (soloPlayer)
+                        {
+                            berserkerEvents.ScheduleEvent(EVENT_SOLO_WAVE, 1500);
+                            break;
+                        }
 
                         if (Creature* sylvana = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_LADY_SYLVANAS_WINDRUNNER) : ObjectGuid::Empty))
                             instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, sylvana);
@@ -406,42 +492,22 @@ class boss_galakras : public CreatureScript
                         if (Creature* vereesa = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_VEREESA_WINDRUNNER) : ObjectGuid::Empty))
                             instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, vereesa);
 
-                        me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED);
-                        me->SetInCombatWithZone();
-
-                        if (instance)
-                            instance->DoUpdateWorldState(WORLDSTATE_SOUTH_TOWER_PROGRESS, 1);
-
+                        instance->DoUpdateWorldState(WORLDSTATE_SOUTH_TOWER_PROGRESS, 1);
                         berserkerEvents.ScheduleEvent(EVENT_SIEGE_TOWER, 1 * IN_MILLISECONDS);
                         berserkerEvents.ScheduleEvent(EVENT_NEXT_WAVE, 1.5 * IN_MILLISECONDS);
                         break;
+                    }
                     case ACTION_BRING_DOWN:
-                        if (hasHitByCannon)
-                            break;
-
-                        hasHitByCannon = true;
-                        Talk(TALK_SPECIAL_1);
-                        scheduler.CancelAll();
-                        berserkerEvents.CancelEvent(EVENT_SIEGE_TOWER);
-                        berserkerEvents.CancelEvent(EVENT_NEXT_WAVE);
-
-                        if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
-                        {
-                            zaela->ExitVehicle();
-                            zaela->AI()->Talk(TALK_SPECIAL_14); // Announce
-                            zaela->AI()->Talk(TALK_SPECIAL_15);
-                            zaela->DespawnOrUnsummon(3 * IN_MILLISECONDS);
-                            DoCast(me, SPELL_EJECT_ALL_PASSENGERS);
-                        }
-
-                        me->GetMotionMaster()->MovePoint(0, galakrasWavePoint[0]);
-                        berserkerEvents.ScheduleEvent(EVENT_SECOND_PHASE, me->GetSplineDuration());
+                        if (!soloPlayer)
+                            BeginLanding();
                         break;
                     case ACTION_CALL_DEMOLISHER:
-                        berserkerEvents.ScheduleEvent(EVENT_CALL_DEMOLISHER, 9.5 * IN_MILLISECONDS);
+                        if (!soloPlayer)
+                            berserkerEvents.ScheduleEvent(EVENT_CALL_DEMOLISHER, 9.5 * IN_MILLISECONDS);
                         break;
                     case ACTION_RECALL_EXPERT:
-                        berserkerEvents.ScheduleEvent(EVENT_SIEGE_TOWER, 1 * IN_MILLISECONDS);
+                        if (!soloPlayer)
+                            berserkerEvents.ScheduleEvent(EVENT_SIEGE_TOWER, 1 * IN_MILLISECONDS);
                         break;
                 }
             }
@@ -452,6 +518,7 @@ class boss_galakras : public CreatureScript
                     return;
 
                 hasEvade = true;
+                ClearSoloGalakras();
 
                 _EnterEvadeMode();
                 BossAI::EnterEvadeMode();
@@ -523,6 +590,7 @@ class boss_galakras : public CreatureScript
 
             void JustDied(Unit* /*killer*/) override
             {
+                ClearSoloGalakras();
                 _JustDied();
 
                 if (instance)
@@ -596,7 +664,7 @@ class boss_galakras : public CreatureScript
             {
                 summons.Summon(summon);
 
-                if (summon->GetEntry() == NPC_GALAKRAS_DRAGONMAW_GRUNT_2)
+                if (soloPlayer || summon->GetEntry() == NPC_GALAKRAS_DRAGONMAW_GRUNT_2)
                     return;
 
                 // Ignore combat assistant for flameslingers INNER tower
@@ -604,10 +672,31 @@ class boss_galakras : public CreatureScript
                     summon->SetInCombatWithZone();
             }
 
+            void SummonedCreatureDies(Creature* summon, Unit* /*killer*/) override
+            {
+                if (soloWave.erase(summon->GetGUID()) && soloWave.empty())
+                    BeginLanding();
+            }
+
+            void MovementInform(uint32 type, uint32 pointId) override
+            {
+                if (soloPlayer && type == POINT_MOTION_TYPE && pointId == SoloGalakrasLandingPoint)
+                    berserkerEvents.RescheduleEvent(EVENT_SECOND_PHASE, 1);
+            }
+
+            void SummonedCreatureDespawn(Creature* summon) override
+            {
+                BossAI::SummonedCreatureDespawn(summon);
+                if (soloWave.contains(summon->GetGUID()))
+                    EnterEvadeMode();
+            }
+
             uint32 GetData(uint32 type) const override
             {
                 switch (type)
                 {
+                    case TYPE_SOLO_GALAKRAS:
+                        return !soloPlayer.IsEmpty();
                     case TYPE_SOUTH_TOWER:
                         return southTowerData;
                     case TYPE_SOUTH_TOWER_COUNTER:
@@ -759,6 +848,12 @@ class boss_galakras : public CreatureScript
             {
                 scheduler.Update(diff);
 
+                if (soloPlayer)
+                {
+                    UpdateSoloGalakras(diff);
+                    return;
+                }
+
                 if (!UpdateVictim())
                     return;
 
@@ -789,63 +884,23 @@ class boss_galakras : public CreatureScript
                             if (++waveCounter > 9) // after 9td wave just repeat last 4
                                 waveCounter = 6;
 
-                            auto key = invWaveType.find(waveCounter);
-                            auto keyflex = invWaveTypeFlex.find(waveCounter);
+                            bool isFlex = instance->GetData(DATA_FLEX);
+                            bool smallFlex = isFlex && instance->instance->GetPlayersCountExceptGMs() < 15;
+                            auto const& wave = (smallFlex ? invWaveTypeFlex : invWaveType).at(waveCounter);
 
-                            if (instance && instance->GetData(DATA_FLEX) && instance->instance->GetPlayersCountExceptGMs() < 15) // If we have less than 15 players on flex, use flex script
-                            {
-                                    if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
-                                        zaela->AI()->Talk(urand(TALK_SPECIAL_4, TALK_SPECIAL_5));
-                                for (uint8 i = 0; i < 6; i++)
-                                    if (keyflex->second[i])
-                                        me->SummonCreature(keyflex->second[i], galakrasWavePoint[i], TEMPSUMMON_MANUAL_DESPAWN);
-                            }
-                            else 
-                                if (instance && !instance->GetData(DATA_FLEX)) // If we are in instance and not flex raid, use normal script
-                                {
-                                    if (key->first != 4 && key->first != 9) // not announce dragons
-                                        if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
-                                            zaela->AI()->Talk(urand(TALK_SPECIAL_4, TALK_SPECIAL_5));
-                                    for (uint8 i = 0; i < 6; i++)
-                                        if (key->second[i])
-                                            me->SummonCreature(key->second[i], galakrasWavePoint[i], TEMPSUMMON_MANUAL_DESPAWN);
-                                }
-                            else 
-                                    if (instance && instance->GetData(DATA_FLEX) && instance->instance->GetPlayersCountExceptGMs() > 15) // If We are in Flex and Have more than 15 players we use normal spawns
-                                    {
-                                        if (key->first != 4 && key->first != 9) // not announce dragons
-                                            if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
-                                                zaela->AI()->Talk(urand(TALK_SPECIAL_4, TALK_SPECIAL_5));
-                                        for (uint8 i = 0; i < 6; i++)
-                                            if (key->second[i])
-                                                me->SummonCreature(key->second[i], galakrasWavePoint[i], TEMPSUMMON_MANUAL_DESPAWN);
-                                    }
-                        if (instance && !instance->GetData(DATA_FLEX))
-                            berserkerEvents.ScheduleEvent(EVENT_NEXT_WAVE, 60 * IN_MILLISECONDS); 
-                            else
-                                if (instance && instance->GetData(DATA_FLEX) && instance->instance->GetPlayersCountExceptGMs() < 26)
-                                    berserkerEvents.ScheduleEvent(EVENT_NEXT_WAVE, 50 * IN_MILLISECONDS); // Wave in Flex Have -10 Seconds cause we have less mobs
+                            if (smallFlex || (waveCounter != 4 && waveCounter != 9))
+                                if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance->GetGuidData(NPC_ZAELA)))
+                                    zaela->AI()->Talk(urand(TALK_SPECIAL_4, TALK_SPECIAL_5));
 
+                            for (size_t i = 0; i < wave.size(); ++i)
+                                if (wave[i])
+                                    me->SummonCreature(wave[i], galakrasWavePoint[i], TEMPSUMMON_MANUAL_DESPAWN);
+
+                            berserkerEvents.ScheduleEvent(EVENT_NEXT_WAVE, (isFlex ? 50 : 60) * IN_MILLISECONDS);
                             break;
                         }
                         case EVENT_SECOND_PHASE:
-                            me->StopMoving();
-                            me->GetMotionMaster()->Clear();
-                            me->SetAnimTier(AnimTier::Ground);
-                            me->OverrideInhabitType(INHABIT_GROUND);
-                            me->UpdateMovementFlags();
-
-                            me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC);
-                            DoZoneInCombat(me, 150.0f);
-
-                            if (Unit* target = me->GetVictim())
-                                me->RemoveChanneledCast(target->GetGUID());
-
-                            if (instance)
-                                me->GetInstanceScript()->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
-
-                            events.ScheduleEvent(EVENT_FLAMES_OF_GALAKROND, 5.5 * IN_MILLISECONDS);
-                            events.ScheduleEvent(EVENT_PULSING_FLAMES, 12.5 * IN_MILLISECONDS);
+                            StartGroundPhase();
                             break;
                         case EVENT_CALL_DEMOLISHER:
                             if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
@@ -903,12 +958,255 @@ class boss_galakras : public CreatureScript
                 if (hasHitByCannon)
                     DoMeleeAttackIfReady();
             }
+
+            Player* GetSoloPlayer() const
+            {
+                return ObjectAccessor::GetPlayer(*me, soloPlayer);
+            }
+
+            Position const& GetSoloOrbDestination() const
+            {
+                return soloOrbDestination;
+            }
+
+            bool IsSoloWaveMember(ObjectGuid const& guid) const
+            {
+                return soloWave.contains(guid);
+            }
+
+            Unit* GetSoloWaveHealTarget(Unit const& caster) const
+            {
+                Creature* lowest = nullptr;
+                for (ObjectGuid const& guid : soloWave)
+                    if (Creature* add = ObjectAccessor::GetCreature(*me, guid))
+                        if (add->IsAlive() && add->GetHealthPct() < 100.0f && add->GetExactDist2d(&caster) <= 35.0f &&
+                            (!lowest || add->GetHealthPct() < lowest->GetHealthPct()))
+                            lowest = add;
+
+                return lowest;
+            }
+
+            void PlaySoloImpact(uint32 spellId, Position const& impact)
+            {
+                if (SpellInfo const* spell = sSpellMgr->GetSpellInfo(spellId, me->GetMap()->GetDifficulty()))
+                    if (spell->SpellVisual[0])
+                        me->SendPlaySpellVisual(spell->SpellVisual[0], impact.GetPositionX(), impact.GetPositionY(), impact.GetPositionZ(), 1.0f);
+            }
+
+        private:
+            Player* FindSoloParticipant() const
+            {
+                for (auto const& reference : me->GetMap()->GetPlayers())
+                    if (Player* player = reference.GetSource())
+                        if (!player->IsGameMaster() && player->IsAlive() &&
+                            player->GetExactDist2d(&galakrasWavePoint[0]) <= SoloArenaRadius &&
+                            std::abs(player->GetPositionZ() - galakrasWavePoint[0].GetPositionZ()) <= 18.0f)
+                            return player;
+
+                return nullptr;
+            }
+
+            void ClearSoloGalakras()
+            {
+                if (soloPlayer)
+                {
+                    soloPlayer.Clear();
+                    scheduler.CancelAll();
+                    me->RemoveAllAreasTrigger();
+                }
+
+                soloWave.clear();
+                soloGrounded = false;
+            }
+
+            void SpawnSoloWave(Player& player)
+            {
+                if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance->GetGuidData(NPC_ZAELA)))
+                    zaela->AI()->Talk(TALK_SPECIAL_4);
+
+                for (size_t i = 0; i < SoloGalakrasWave.size(); ++i)
+                {
+                    Creature* add = me->SummonCreature(SoloGalakrasWave[i], galakrasWavePoint[i], TEMPSUMMON_MANUAL_DESPAWN);
+                    if (!add)
+                    {
+                        EnterEvadeMode();
+                        return;
+                    }
+
+                    soloWave.insert(add->GetGUID());
+                    if (IsGalakrasWaveTrash(add->GetEntry()))
+                    {
+                        add->HandleStatModifier(UNIT_MOD_HEALTH, TOTAL_PCT, (SoloWaveTrashMultiplier - 1) * 100.0f, true);
+                        add->SetFullHealth();
+                        add->ResetPlayerDamageReq();
+                    }
+
+                    add->SetInCombatWithZone();
+                    add->GetThreatManager().AddThreat(&player, 1.0f);
+                    add->AI()->AttackStart(&player);
+                }
+            }
+
+            void BeginLanding()
+            {
+                if (hasHitByCannon)
+                    return;
+
+                hasHitByCannon = true;
+                Talk(TALK_SPECIAL_1);
+                scheduler.CancelAll();
+                berserkerEvents.CancelEvent(EVENT_SIEGE_TOWER);
+                berserkerEvents.CancelEvent(EVENT_NEXT_WAVE);
+
+                if (Creature* zaela = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_ZAELA) : ObjectGuid::Empty))
+                {
+                    zaela->ExitVehicle();
+                    zaela->AI()->Talk(TALK_SPECIAL_14);
+                    zaela->AI()->Talk(TALK_SPECIAL_15);
+                    zaela->DespawnOrUnsummon(3000);
+                    DoCast(me, SPELL_EJECT_ALL_PASSENGERS);
+                }
+
+                if (soloPlayer)
+                {
+                    berserkerEvents.ScheduleEvent(EVENT_SECOND_PHASE, 20000);
+                    me->GetMotionMaster()->MovePoint(SoloGalakrasLandingPoint, galakrasWavePoint[0], false);
+                }
+                else
+                {
+                    me->GetMotionMaster()->MovePoint(0, galakrasWavePoint[0]);
+                    berserkerEvents.ScheduleEvent(EVENT_SECOND_PHASE, me->GetSplineDuration());
+                }
+            }
+
+            void StartGroundPhase()
+            {
+                me->StopMoving();
+                me->GetMotionMaster()->Clear();
+                me->SetAnimTier(AnimTier::Ground);
+                me->OverrideInhabitType(INHABIT_GROUND);
+                me->UpdateMovementFlags();
+                me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC | UNIT_FLAG_PACIFIED);
+                me->SetReactState(REACT_AGGRESSIVE);
+
+                if (soloPlayer)
+                {
+                    summons.DespawnEntry(DragonmawWarBanner);
+                    summons.DespawnEntry(DragonmawHealingTideTotem);
+                    soloGrounded = true;
+                    if (Player* player = GetSoloPlayer())
+                        me->RemoveChanneledCast(player->GetGUID());
+
+                    // Refresh the threat references that were offline while the boss was immune.
+                    me->GetThreatManager().GetCurrentVictim();
+
+                    events.ScheduleEvent(EVENT_SOLO_ORB_WARNING, 5000);
+                }
+                else
+                {
+                    DoZoneInCombat(me, 150.0f);
+                    if (Unit* target = me->GetThreatManager().GetCurrentVictim())
+                        me->RemoveChanneledCast(target->GetGUID());
+
+                    events.ScheduleEvent(EVENT_FLAMES_OF_GALAKROND, 5500);
+                    events.ScheduleEvent(EVENT_PULSING_FLAMES, 12500);
+                }
+
+                if (instance)
+                    instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me);
+            }
+
+            void UpdateSoloGalakras(uint32 diff)
+            {
+                Player* player = GetSoloPlayer();
+                if (!player || !player->IsAlive() || player->IsGameMaster() ||
+                    player->GetExactDist2d(&galakrasWavePoint[0]) > SoloArenaRadius ||
+                    std::abs(player->GetPositionZ() - galakrasWavePoint[0].GetPositionZ()) > 18.0f)
+                {
+                    EnterEvadeMode();
+                    return;
+                }
+
+                if (!soloGrounded)
+                {
+                    berserkerEvents.Update(diff);
+                    switch (berserkerEvents.ExecuteEvent())
+                    {
+                        case EVENT_SOLO_WAVE:
+                            SpawnSoloWave(*player);
+                            break;
+                        case EVENT_SECOND_PHASE:
+                            if (me->GetExactDist(&galakrasWavePoint[0]) > 3.0f)
+                            {
+                                Position const& landing = galakrasWavePoint[0];
+                                me->NearTeleportTo(landing.GetPositionX(), landing.GetPositionY(), landing.GetPositionZ(), landing.GetOrientation());
+                            }
+                            StartGroundPhase();
+                            break;
+                    }
+                    return;
+                }
+
+                events.Update(diff);
+                while (uint32 eventId = events.ExecuteEvent())
+                {
+                    switch (eventId)
+                    {
+                        case EVENT_SOLO_ORB_WARNING:
+                            soloOrbDestination = player->GetPosition();
+                            DoCast(player, SPELL_FLAMES_OF_GALAKROND_ANN, true);
+                            player->GetSession()->SendNotification("Flames of Galakrond: move away from your position!");
+                            events.ScheduleEvent(EVENT_SOLO_ORB_LAUNCH, SoloOrbWarningTime);
+                            events.ScheduleEvent(EVENT_SOLO_ORB_WARNING, 11000);
+                            break;
+                        case EVENT_SOLO_ORB_LAUNCH:
+                            DoCast(me, SPELL_FLAMES_OF_GALAKROND_AT, true);
+                            break;
+                    }
+                }
+
+                if (UpdateVictim())
+                    DoMeleeAttackIfReady();
+                else if (player->isTargetableForAttack())
+                    AttackStart(player);
+            }
         };
 
         CreatureAI* GetAI(Creature* creature) const override
         {
             return new boss_galakrasAI(creature);
         }
+};
+
+namespace
+{
+    boss_galakras::boss_galakrasAI* GetSoloGalakras(WorldObject& source)
+    {
+        if (InstanceScript* instance = source.GetInstanceScript())
+            if (Creature* boss = ObjectAccessor::GetCreature(source, instance->GetGuidData(DATA_GALAKRAS)))
+                if (boss->IsAlive() && boss->IsAIEnabled)
+                    if (auto* ai = CAST_AI(boss_galakras::boss_galakrasAI, boss->AI()))
+                        if (ai->GetData(TYPE_SOLO_GALAKRAS))
+                            return ai;
+
+        return nullptr;
+    }
+}
+
+class galakras_solo_wave_melee final : public UnitScript
+{
+public:
+    galakras_solo_wave_melee() : UnitScript("galakras_solo_wave_melee") { }
+
+    void ModifyMeleeDamage(Unit* /*target*/, Unit* attacker, uint32& damage) override
+    {
+        if (!attacker || !IsGalakrasWaveTrash(attacker->GetEntry()))
+            return;
+
+        if (auto* boss = GetSoloGalakras(*attacker))
+            if (boss->IsSoloWaveMember(attacker->GetGUID()))
+                damage *= SoloWaveTrashMultiplier;
+    }
 };
 
 // Master Cannoneer Dagryn 72356
@@ -1073,7 +1371,7 @@ struct npc_high_enforcer_thranok : public ScriptedAI
     void JustEngagedWith(Unit* /*who*/) override
     {
         events.ScheduleEvent(EVENT_SHATTERED_CLEAVE, 6.5 * IN_MILLISECONDS);
-        events.ScheduleEvent(EVENT_SKULLCRACKER, 17.5 * IN_MILLISECONDS);
+        events.ScheduleEvent(EVENT_SKULLCRACKER, GetSoloGalakras(*me) ? 11000 : 17500);
     }
 
     void UpdateAI(uint32 diff) override
@@ -1483,6 +1781,12 @@ struct npc_galakras_dragonmaw_flagbearer : public ScriptedAI
         events.ScheduleEvent(EVENT_WAR_BANNER, 8.5 * IN_MILLISECONDS);
     }
 
+    void JustSummoned(Creature* summon) override
+    {
+        if (auto* boss = GetSoloGalakras(*me))
+            boss->JustSummoned(summon);
+    }
+
     void UpdateAI(uint32 diff) override
     {
         if (!UpdateVictim())
@@ -1544,8 +1848,22 @@ struct npc_galakras_dragonmaw_tidal_shaman : public ScriptedAI
         events.ScheduleEvent(EVENT_HEALING_TIDE_TOTEM, 9 * IN_MILLISECONDS);
     }
 
+    void JustSummoned(Creature* summon) override
+    {
+        if (auto* boss = GetSoloGalakras(*me))
+            boss->JustSummoned(summon);
+    }
+
     ObjectGuid GetLowestFriendGUID()
     {
+        if (auto* boss = GetSoloGalakras(*me))
+        {
+            if (Unit* target = boss->GetSoloWaveHealTarget(*me))
+                return target->GetGUID();
+
+            return ObjectGuid::Empty;
+        }
+
         std::list<Creature*> tmpTargets;
 
         GetCreatureListWithEntryInGrid(tmpTargets, me, NPC_DRAGONMAW_TIDAL_SHAMAN, 40.0f);
@@ -2416,7 +2734,8 @@ class npc_galakras_jaina_proudmoore : public CreatureScript
 
         bool OnGossipHello(Player* player, Creature* creature) override
         {
-            if (player->GetInstanceScript() && player->GetInstanceScript()->GetBossState(DATA_GALAKRAS) == DONE)
+            InstanceScript* instance = player->GetInstanceScript();
+            if (!CanStartGalakras(instance) || instance->GetData(DATA_GROUP_FACTION))
                 return false;
 
             player->ADD_GOSSIP_ITEM(GOSSIP_ICON_CHAT, "I`m ready!", GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + 1);
@@ -2428,7 +2747,8 @@ class npc_galakras_jaina_proudmoore : public CreatureScript
         {
             player->PlayerTalkClass->ClearMenus();
 
-            if (action == GOSSIP_ACTION_INFO_DEF + 1)
+            InstanceScript* instance = player->GetInstanceScript();
+            if (action == GOSSIP_ACTION_INFO_DEF + 1 && CanStartGalakras(instance) && !instance->GetData(DATA_GROUP_FACTION))
                 creature->AI()->DoAction(ACTION_START_INTRO);
 
             player->CLOSE_GOSSIP_MENU();
@@ -2455,9 +2775,6 @@ class npc_galakras_jaina_proudmoore : public CreatureScript
                 events.Reset();
                 hasEvade = false;
                 me->setRegeneratingHealth(false);
-
-                if (me->GetInstanceScript() && me->GetInstanceScript()->GetData(DATA_GROUP_FACTION))
-                    me->DespawnOrUnsummon();
 
                 if (instance && instance->GetBossState(DATA_GALAKRAS) != IN_PROGRESS)
                     me->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
@@ -2522,8 +2839,7 @@ class npc_galakras_jaina_proudmoore : public CreatureScript
                         scheduler
                             .Schedule(Milliseconds(delay += 3000), [this](TaskContext context)
                         {
-                            if (Creature* galakras = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(DATA_GALAKRAS) : ObjectGuid::Empty))
-                                galakras->AI()->DoAction(ACTION_START_INTRO);
+                            StartGalakrasFromGossip(me, instance);
                         });
                         break;
                     case ACTION_GALAKRAS_DEFEAT:
@@ -2640,7 +2956,8 @@ class npc_galakras_lorthemar_theron : public CreatureScript
 
         bool OnGossipHello(Player* player, Creature* creature) override
         {
-            if (player->GetInstanceScript() && player->GetInstanceScript()->GetBossState(DATA_GALAKRAS) == DONE)
+            InstanceScript* instance = player->GetInstanceScript();
+            if (!CanStartGalakras(instance) || !instance->GetData(DATA_GROUP_FACTION))
                 return false;
 
             player->ADD_GOSSIP_ITEM(GOSSIP_ICON_CHAT, "I`m ready!", GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + 1);
@@ -2652,7 +2969,8 @@ class npc_galakras_lorthemar_theron : public CreatureScript
         {
             player->PlayerTalkClass->ClearMenus();
     
-            if (action == GOSSIP_ACTION_INFO_DEF + 1)
+            InstanceScript* instance = player->GetInstanceScript();
+            if (action == GOSSIP_ACTION_INFO_DEF + 1 && CanStartGalakras(instance) && instance->GetData(DATA_GROUP_FACTION))
                 creature->AI()->DoAction(ACTION_START_INTRO);
     
             player->CLOSE_GOSSIP_MENU();
@@ -2678,9 +2996,6 @@ class npc_galakras_lorthemar_theron : public CreatureScript
                 events.Reset();
                 hasEvade = false;
                 me->setRegeneratingHealth(false);
-
-                if (me->GetInstanceScript() && !me->GetInstanceScript()->GetData(DATA_GROUP_FACTION))
-                    me->DespawnOrUnsummon();
 
                 if (instance && instance->GetBossState(DATA_GALAKRAS) != IN_PROGRESS)
                     me->SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
@@ -2735,8 +3050,7 @@ class npc_galakras_lorthemar_theron : public CreatureScript
                         scheduler
                             .Schedule(Milliseconds(delay += 3500), [this](TaskContext context)
                         {
-                            if (Creature* galakras = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(DATA_GALAKRAS) : ObjectGuid::Empty))
-                                galakras->AI()->DoAction(ACTION_START_INTRO);
+                            StartGalakrasFromGossip(me, instance);
                         });
                         break;
                     case ACTION_GALAKRAS_DEFEAT:
@@ -3650,6 +3964,28 @@ class spell_galakras_tower_strength_north : public AuraScript
     }
 };
 
+// Skull Cracker 146848 and Tidal Wave damage 147820
+class spell_galakras_solo_wave_damage : public SpellScript
+{
+    PrepareSpellScript(spell_galakras_solo_wave_damage);
+
+    void HandleDamage(SpellEffIndex /*effectIndex*/)
+    {
+        if (auto* boss = GetSoloGalakras(*GetCaster()))
+        {
+            Player* player = GetHitPlayer();
+            uint32 const percent = GetSpellInfo()->Id == SPELL_SKULL_CRACKER ? 80 : 24;
+            if (player && player == boss->GetSoloPlayer())
+                SetHitDamage(player->CountPctFromMaxHealth(percent));
+        }
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_galakras_solo_wave_damage::HandleDamage, EFFECT_FIRST_FOUND, SPELL_EFFECT_SCHOOL_DAMAGE);
+    }
+};
+
 // Flames of Galakrond 147068
 class spell_galakras_flames_of_galakrond : public AuraScript
 {
@@ -4043,41 +4379,60 @@ class sat_galakras_flames_of_galakrond : public IAreaTriggerAura
     {
         affectedCount = 0;
 
+        if (!GetCaster())
+            return;
+
+        if (auto* boss = GetSoloGalakras(*GetCaster()))
+        {
+            soloOrb = true;
+            soloDestination = boss->GetSoloOrbDestination();
+            if (AreaTrigger* at = GetAreaTrigger())
+                StartPath(*at, soloDestination, SoloOrbTravelTime);
+            return;
+        }
+
         if (Creature* caster = GetCaster()->ToCreature())
         {
             if (AreaTrigger* at = GetAreaTrigger())
             {
                 if (Unit* target = ObjectAccessor::GetUnit(*caster, caster->AI()->GetGUID()))
                 {
-                    float dist = at->GetExactDist2d(target);
-                    float angle = at->GetAngle(target);
-
-                    // Blizzlike only 2 points, but it's okay for now
-                    std::vector<Position> path;
-
-                    path.push_back(at->GetPosition());
-
-                    int32 count = dist / 2;
-
-                    for (int32 i = 1; i < count - 1; ++i)
-                    {
-                        Position newPos = path.back();
-                        float x = at->GetPositionX() + (2.0f * i * std::cos(angle));
-                        float y = at->GetPositionY() + (2.0f * i * std::sin(angle));
-
-                        float z = at->GetPositionZ();
-                        at->UpdateAllowedPositionZ(x, y, z);
-                        path.push_back({ x, y, z });
-                    }
-
-                    path.push_back(target->GetPosition());
-
-                    // Confirmed by sniffs
-                    int32 time = dist * 0.1f * IN_MILLISECONDS;
-                    at->InitSpline(path, time);
+                    int32 const time = at->GetExactDist2d(target) * 0.1f * IN_MILLISECONDS;
+                    StartPath(*at, target->GetPosition(), time);
                 }
             }
         }
+    }
+
+    void StartPath(AreaTrigger& at, Position const& destination, int32 time)
+    {
+        std::vector<Position> path;
+        path.push_back(at.GetPosition());
+        float const distance = at.GetExactDist2d(&destination);
+        float const angle = at.GetAngle(&destination);
+        int32 const count = distance / 2.0f;
+
+        for (int32 i = 1; i < count - 1; ++i)
+        {
+            float const x = at.GetPositionX() + 2.0f * i * std::cos(angle);
+            float const y = at.GetPositionY() + 2.0f * i * std::sin(angle);
+            float z = at.GetPositionZ();
+            at.UpdateAllowedPositionZ(x, y, z);
+            path.push_back({ x, y, z });
+        }
+
+        path.push_back(destination);
+        at.InitSpline(path, time);
+    }
+
+    void HitSoloPlayer(Player& player)
+    {
+        if (soloHit || !player.IsAlive())
+            return;
+
+        soloHit = true;
+        if (Unit* caster = GetCaster())
+            caster->SpellNonMeleeDamageLog(&player, SPELL_FLAMES_OF_GALAKROND_EFF, player.CountPctFromMaxHealth(60));
     }
 
     bool CheckTriggering(WorldObject* triggering) override
@@ -4087,6 +4442,17 @@ class sat_galakras_flames_of_galakrond : public IAreaTriggerAura
 
     void OnTriggeringApply(WorldObject* triggering) override
     {
+        if (soloOrb)
+        {
+            if (GetCaster())
+                if (auto* boss = GetSoloGalakras(*GetCaster()))
+                    if (Player* player = triggering->ToPlayer())
+                        if (player == boss->GetSoloPlayer())
+                            HitSoloPlayer(*player);
+
+            return;
+        }
+
         if (Player* itr = triggering->ToPlayer())
         {
             if (Unit* caster = GetCaster())
@@ -4115,6 +4481,21 @@ class sat_galakras_flames_of_galakrond : public IAreaTriggerAura
 
     void OnDestinationReached() override
     {
+        if (!GetCaster())
+            return;
+
+        if (soloOrb)
+        {
+            if (auto* boss = GetSoloGalakras(*GetCaster()))
+            {
+                boss->PlaySoloImpact(SPELL_FLAMES_OF_GALAKROND_EFF, soloDestination);
+                if (Player* player = boss->GetSoloPlayer())
+                    if (IsInGalakrasImpact(*player, soloDestination, SoloOrbImpactRadius))
+                        HitSoloPlayer(*player);
+            }
+            return;
+        }
+
         if (Creature* caster = GetCaster()->ToCreature())
         {
             if (caster->GetMap()->Is25ManRaid())
@@ -4129,6 +4510,9 @@ class sat_galakras_flames_of_galakrond : public IAreaTriggerAura
     }
 
     uint32 affectedCount;
+    Position soloDestination;
+    bool soloOrb = false;
+    bool soloHit = false;
 };
 
 // Areatrigger 9360
@@ -4184,6 +4568,7 @@ class AreaTrigger_at_soo_north_tower : public AreaTriggerScript
 void AddSC_galakras()
 {
     new boss_galakras();
+    new galakras_solo_wave_melee();
 
     new creature_script<npc_master_cannoneer_dagryn>("npc_master_cannoneer_dagryn");
     new creature_script<npc_high_enforcer_thranok>("npc_high_enforcer_thranok");
@@ -4226,6 +4611,7 @@ void AddSC_galakras()
     new spell_script<spell_galakras_flame_arrows>("spell_galakras_flame_arrows");
     new aura_script<spell_galakras_tower_strength>("spell_galakras_tower_strength");
     new aura_script<spell_galakras_tower_strength_north>("spell_galakras_tower_strength_north");
+    new spell_script<spell_galakras_solo_wave_damage>("spell_galakras_solo_wave_damage");
     new aura_script<spell_galakras_flames_of_galakrond>("spell_galakras_flames_of_galakrond");
     new aura_script<spell_galakras_healing_tide_proc>("spell_galakras_healing_tide_proc");
     new spell_script<spell_galakras_drakefire_selector>("spell_galakras_drakefire_selector");

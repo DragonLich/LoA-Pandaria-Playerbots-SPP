@@ -16,6 +16,7 @@
 */
 
 #include "ObjectMgr.h"
+#include "AreaTrigger.h"
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
 #include "SpellScript.h"
@@ -36,9 +37,15 @@
 #include "Map.h"
 #include "VehicleDefines.h"
 #include "SpellInfo.h"
+#include "SpellMgr.h"
 #include "MoveSplineInit.h"
+#include "PathGenerator.h"
 #include "siege_of_orgrimmar.h"
 #include "CreatureAI.h"
+#include "TemporarySummon.h"
+
+#include <array>
+#include <cmath>
 
 enum Yells
 {
@@ -65,7 +72,6 @@ enum Yells
     SAY_SHA_OF_PRIDE_UNLEASHED     = 2, // You've let your pride cloud your vision, Titan puppet! You can never contain ME!
     SAY_SHA_OF_PRIDE_KILL          = 3, // 0 - That one is WEAK.; 1 - That one is unworthy of your group.; 2 - Blame your companions! .
     SAY_SHA_OF_PRIDE_SELF_REFLECT  = 4, // 0 - You are better than your companions!; 1 - Your arrogance compels you... .
-    SAY_SHA_OF_PRIDE_SWEL_PRIDE    = 5, // 0 - Succumb to your pride!; 1 - You should bow to no king or warchief. .
     SAY_SHA_OF_PRIDE_CORR_PRISON   = 6, // Your arrogance feeds me!
     SAY_SHA_OF_PRIDE_SWELLING_ANN  = 7,
 
@@ -143,7 +149,6 @@ enum Spells
     // Projection
     SPELL_PROJECTION_DUMMY         = 146822, // 6 second player aura.
     SPELL_PROJECTION_EXPLODE       = 145320, // Damage. Needs script for Pride addition.
-    SPELL_PROJECTION_MISSLE        = 145066,
     SPELL_PROJECTION_NOT_EXPLODE   = 145526,
 
     // Aura of Pride
@@ -165,17 +170,18 @@ enum Spells
     // Banishment
     SPELL_BANISHMENT               = 146823, // Main spell, Cast time, Dummy (Effect 0) for SPELL_BANISHMENT_AURA, Send Event (Effect 1).
     SPELL_BANISHMENT_AURA          = 145215, // Screen Effect, Phase, Move Forward force, Periodic Damage, Trigger spell (Effect 5).
-    SPELL_BANISHMENT_AT            = 145217, // Creates 9 AreaTriggers.
     SPELL_BANISHMENT_SIZE          = 145684, // 75% size increase.
     SPELL_BANISHMENT_STUN          = 146623, // Stun.
     SPELL_BANISHMENT_TELEPORT      = 148705, // Teleport visual and effect.
 
     // Unstable Corruption
     SPELL_RIFT_OF_CORRUPTION_DUMMY = 147183, // Effect 0 - Periodic Dummy for Spawn Effect. The Sha's energy tears open Rifts of Corruption every 8 sec. 
-    SPELL_RIFT_OF_CORRUPTION_VIS   = 147186, // NPC visual. Also 147210 & 147211.
+    SPELL_RIFT_OF_CORRUPTION_VIS   = 147186,
+    SPELL_RIFT_OF_CORRUPTION_IDLE  = 147210, // Stock visual applied by the creature addon.
+    SPELL_RIFT_OF_CORRUPTION_GLOW  = 147211,
     SPELL_RIFT_OF_CORRUPTION_SPAWN = 147199, // Spawn effect.
     SPELL_RIFT_OF_CORRUPTION_AT    = 147205,
-    SPELL_BOLT_OF_CORRUPTION_DUMMY = 147389, // Effect 0 - Periodic Trigger. Each rift launches a bolt of corruption at a random player's location every 5 sec.
+    SPELL_BOLT_OF_CORRUPTION_DUMMY = 147389, // Periodic trigger for the rift's bombardment.
     SPELL_BOLT_OF_CORRUPTION_MIS   = 147391, // Missile, triggers SPELL_BOLT_OF_CORRUPTION. Triggered by above.
     SPELL_BOLT_OF_CORRUPTION       = 147198, // Damage.
     SPELL_COLLAPSING_RIFT          = 147388, // Players can close the rifts, causing them to explode, 250000 Shadow damage to all players within 8 yards.
@@ -213,7 +219,6 @@ enum Events
 
     // Sha of Pride.
     EVENT_IMPRISON,
-    EVENT_MARK_OF_ARROGANCE,
     EVENT_SELF_REFLECTION,
     EVENT_MANIFESTATION,
     EVENT_WOUNDED_PRIDE,
@@ -240,6 +245,14 @@ enum Actions
     // Misc
     ACTION_SWELLING_PRIDE_EXECUTE,
     ACTION_UNLEASHED,
+    ACTION_CLOSE_RIFT,
+    ACTION_MOCKING_BLAST_COMPLETED,
+    ACTION_SPAWN_RIFT,
+};
+
+enum SpellVisualKits
+{
+    VISUAL_KIT_DIMENSIONAL_PUNCTURE = 45104,
 };
 
 // Corrupted Prisons count, depending on difficulty.
@@ -404,6 +417,193 @@ struct lorewalkerAI : public ScriptedAI
     }
 };
 
+static bool IsPlayerInShaRoom(Player const* player, Position const& center)
+{
+    return player && player->IsAlive() && !player->IsGameMaster() &&
+        !player->HasAura(SPELL_OVERCOME_CHARMED) &&
+        player->GetExactDist2d(&center) <= 80.0f &&
+        std::abs(player->GetPositionZ() - center.GetPositionZ()) <= 8.0f &&
+        player->GetPositionY() >= NorushenMove[3].GetPositionY();
+}
+
+static bool IsSoloAtShaOfPride(Unit const* source)
+{
+    auto const& players = source->GetMap()->GetPlayers();
+    return std::count_if(players.begin(), players.end(), [](auto const& reference)
+    {
+        return IsPlayerInShaRoom(reference.GetSource(), shaPrideSpawnPos);
+    }) == 1;
+}
+
+namespace
+{
+    constexpr uint32 SwellingPrideVoice = 38910; // Succumb to your pride!
+    constexpr float ShaRoomRotation = 0.20690f;
+    constexpr uint32 MazeWallDisplay = 65120;
+    constexpr uint32 MazeOrbDisplay = 42125; // Clever Ashyo's Healing Sphere.
+    constexpr uint32 MazeOrbHeal = 149008; // Orb of Light heal log.
+    constexpr uint32 MazeLifetime = 32 * IN_MILLISECONDS;
+    constexpr uint32 MazeDamagePeriod = IN_MILLISECONDS;
+    constexpr uint32 MazeOrbRespawn = 1 * IN_MILLISECONDS;
+    constexpr uint8 MazeDamagePct = 5;
+    constexpr uint8 MazeOrbHealPct = 25;
+
+    constexpr std::array<float, 3> RiftDistances = { 24.0f, 35.0f, 43.0f };
+    constexpr float RiftAngleStep = 2.39996323f;
+    constexpr uint32 RiftSpawnFrequencyPct = 65;
+    constexpr uint32 FirstRiftDelay = (12 * IN_MILLISECONDS * 100 + RiftSpawnFrequencyPct / 2) / RiftSpawnFrequencyPct;
+    constexpr uint32 RiftSpawnInterval = (10 * IN_MILLISECONDS * 100 + RiftSpawnFrequencyPct / 2) / RiftSpawnFrequencyPct;
+
+    // Keep the screen and phase effects. The encounter owns movement and damage timing.
+    constexpr uint32 BanishmentAuraEffects = (1u << EFFECT_0) | (1u << EFFECT_1);
+    constexpr int16 MazeSide = 15;
+    constexpr int16 MazeCellCount = MazeSide * MazeSide;
+    constexpr float MazeHalfSize = 47.5f;
+    constexpr float MazeCellSize = 2.0f * MazeHalfSize / MazeSide;
+    constexpr char MazeTiles[MazeSide][MazeSide + 1] = {
+        "###############",
+        "#.....#.......#",
+        "#.###.#.#####.#",
+        "#...#...#.....#",
+        "###.###.#.###.#",
+        "#.......#...#.#",
+        "#.###.#####.#.#",
+        "#.#...#.....#.#",
+        "#.#.#.#.###.#.#",
+        "#...#...#...#.#",
+        "#.#####.#.###.#",
+        "#.....#.#.....#",
+        "#.###.#.###.###",
+        "#.............#",
+        "###############",
+    };
+
+    // Surveyed playable floor of the Vault of Y'Shaarj.
+    Position const MazeOrigin = { 748.0653f, 1112.1959f, 356.0720f };
+
+    constexpr int16 MazeCell(int16 column, int16 row)
+    {
+        return row * MazeSide + column;
+    }
+
+    constexpr int16 MazeEntrance = MazeCell(1, 1);
+    constexpr std::array<int16, 12> MazeOrbCells = {
+        MazeCell(3, 1), MazeCell(1, 3), MazeCell(5, 5), MazeCell(1, 7),
+        MazeCell(7, 3), MazeCell(3, 9), MazeCell(5, 11), MazeCell(8, 13),
+        MazeCell(10, 9), MazeCell(11, 5), MazeCell(13, 3), MazeCell(13, 10),
+    };
+    constexpr std::array<std::array<int16, 4>, 4> MazePatrolRoutes = {{
+        { MazeCell(5, 1), MazeCell(5, 5), MazeCell(3, 5), MazeCell(1, 1) },
+        { MazeCell(13, 1), MazeCell(13, 7), MazeCell(11, 7), MazeCell(9, 3) },
+        { MazeCell(1, 13), MazeCell(5, 13), MazeCell(5, 11), MazeCell(1, 11) },
+        { MazeCell(7, 9), MazeCell(7, 13), MazeCell(11, 13), MazeCell(11, 9) },
+    }};
+
+    constexpr bool IsOpenMazeCell(int16 cell)
+    {
+        return cell >= 0 && cell < MazeCellCount && MazeTiles[cell / MazeSide][cell % MazeSide] == '.';
+    }
+
+    float MazeCellCenter(int16 index)
+    {
+        return (float(index) + 0.5f) * MazeCellSize - MazeHalfSize;
+    }
+
+    Position MazeLocalPosition(Position const& world)
+    {
+        float const dx = world.GetPositionX() - MazeOrigin.GetPositionX();
+        float const dy = world.GetPositionY() - MazeOrigin.GetPositionY();
+        float const cosine = std::cos(ShaRoomRotation);
+        float const sine = std::sin(ShaRoomRotation);
+        return { dx * cosine + dy * sine, -dx * sine + dy * cosine, world.GetPositionZ() };
+    }
+
+    int16 MazeCellAt(Position const& local)
+    {
+        float const x = local.GetPositionX();
+        float const y = local.GetPositionY();
+        if (x < -MazeHalfSize || x >= MazeHalfSize || y < -MazeHalfSize || y >= MazeHalfSize)
+            return -1;
+
+        return MazeCell(int16((x + MazeHalfSize) / MazeCellSize), int16((y + MazeHalfSize) / MazeCellSize));
+    }
+
+    bool CrossesMazeWall(Position const& from, Position const& to)
+    {
+        Position const start = MazeLocalPosition(from);
+        Position const end = MazeLocalPosition(to);
+        int16 const startCell = MazeCellAt(start);
+        int16 const endCell = MazeCellAt(end);
+        if (!IsOpenMazeCell(startCell) || !IsOpenMazeCell(endCell))
+            return true;
+
+        for (int16 row = std::min(startCell / MazeSide, endCell / MazeSide);
+            row <= std::max(startCell / MazeSide, endCell / MazeSide); ++row)
+            for (int16 column = std::min(startCell % MazeSide, endCell % MazeSide);
+                column <= std::max(startCell % MazeSide, endCell % MazeSide); ++column)
+            {
+                if (IsOpenMazeCell(MazeCell(column, row)))
+                    continue;
+
+                float first = 0.0f;
+                float last = 1.0f;
+                auto clip = [&first, &last](float from, float to, int16 index)
+                {
+                    float const low = float(index) * MazeCellSize - MazeHalfSize;
+                    float const high = low + MazeCellSize;
+                    float const delta = to - from;
+                    if (std::abs(delta) < 0.001f)
+                        return from >= low && from <= high;
+
+                    float const left = (low - from) / delta;
+                    float const right = (high - from) / delta;
+                    first = std::max(first, std::min(left, right));
+                    last = std::min(last, std::max(left, right));
+                    return first <= last;
+                };
+
+                if (clip(start.GetPositionX(), end.GetPositionX(), column) &&
+                    clip(start.GetPositionY(), end.GetPositionY(), row))
+                    return true;
+            }
+
+        return false;
+    }
+
+    int16 NextMazeCell(int16 start, int16 goal)
+    {
+        if (!IsOpenMazeCell(start) || !IsOpenMazeCell(goal) || start == goal)
+            return start;
+
+        std::array<int16, MazeCellCount> firstStep;
+        firstStep.fill(-1);
+        std::array<int16, MazeCellCount> queue;
+        uint16 tail = 0;
+        queue[tail++] = start;
+        firstStep[start] = start;
+
+        for (uint16 head = 0; head < tail; ++head)
+        {
+            int16 const cell = queue[head];
+            // The closed border keeps horizontal neighbours from wrapping into another row.
+            constexpr std::array<int16, 4> offsets = { -MazeSide, -1, 1, MazeSide };
+            for (int16 const offset : offsets)
+            {
+                int16 const next = cell + offset;
+                if (!IsOpenMazeCell(next) || firstStep[next] != -1)
+                    continue;
+
+                firstStep[next] = cell == start ? next : firstStep[cell];
+                if (next == goal)
+                    return firstStep[next];
+                queue[tail++] = next;
+            }
+        }
+
+        return start;
+    }
+}
+
 // Sha of Pride 71734.
 class boss_sha_of_pride : public CreatureScript
 {
@@ -423,8 +623,47 @@ class boss_sha_of_pride : public CreatureScript
             std::map<uint32, uint32> invPrisonSpellsType;
             uint32 tempPrisonData;
             uint32 energyGainTick;
-            bool hasTriggered;
+            float nextRiftAngle = 0.0f;
+            uint8 nextRiftRing = 0;
+
+            enum class Phase { Opening, BanishmentPending, Banishment, Unleashed };
+
+            static constexpr uint32 BanishmentDuration = 30 * IN_MILLISECONDS;
+            static constexpr uint32 EtherealCorruption = 73972;
+            static constexpr uint32 EtherealCorruptionDamage = 149031;
+
+            struct BanishedPlayer
+            {
+                Position returnPosition;
+                Position safePosition;
+                uint32 contactCooldown = 0;
+                uint32 wallRecovery = 0;
+                uint16 collectedOrbs = 0;
+            };
+
+            struct MazePatrol
+            {
+                ObjectGuid guid;
+                uint8 nextStop = 1;
+            };
+
+            struct MazeOrb
+            {
+                ObjectGuid guid;
+                uint32 respawnTimer = 0;
+            };
+
+            Phase phase = Phase::Opening;
+            std::map<ObjectGuid, BanishedPlayer> banishedPlayers;
+            std::array<MazePatrol, MazePatrolRoutes.size()> mazePatrols{};
+            std::array<MazeOrb, MazeOrbCells.size()> mazeOrbs{};
+            std::vector<ObjectGuid> mazeWalls;
+            ObjectGuid mazeAnchor;
+            uint32 banishmentRemaining = 0;
+            uint32 mazeDamageTimer = MazeDamagePeriod;
+            uint32 mazeCheckTimer = 0;
             bool hasNorushenSpawned;
+            bool wasRegenerating = false;
 
             void Reset() override
             {
@@ -432,6 +671,7 @@ class boss_sha_of_pride : public CreatureScript
                 me->GetMap()->SetWorldState(WORLDSTATE_SHALLOW_YOUR_PRIDE_ADDITIONAL, 1);
                 me->SetReactState(REACT_DEFENSIVE);
 
+                ClearBanishment();
                 _Reset();
                 events.Reset();
                 berserkerEvents.Reset();
@@ -449,7 +689,7 @@ class boss_sha_of_pride : public CreatureScript
                 me->SetMaxPower(POWER_ENERGY, 100);
                 me->SetPower(POWER_ENERGY, 0);
                 energyGainTick = 0;
-                hasTriggered = false;
+                phase = Phase::Opening;
 
                 if (instance && instance->GetData(DATA_SHA_OF_PRIDE_PRE_EVENT) != DONE)
                 {
@@ -464,8 +704,8 @@ class boss_sha_of_pride : public CreatureScript
                     {
                         if (!me->FindNearestCreature(NPC_LINGERING_CORRUPTION, 100.0f, true))
                         {
-                            if (instance)
-                                instance->SetData(DATA_SHA_OF_PRIDE_PRE_EVENT, DONE);
+                            instance->SetData(DATA_SHA_OF_PRIDE_PRE_EVENT, DONE);
+                            DespawnLingeringCorruption();
 
                             me->RemoveAurasDueToSpell(SPELL_SHA_VORTEX_INTRO);
                             me->RemoveAurasDueToSpell(SPELL_EMERGE_SUBMERGE);
@@ -499,7 +739,10 @@ class boss_sha_of_pride : public CreatureScript
                     .Schedule(Seconds(1), [this](TaskContext context)
                 {
                     if (instance && instance->GetData(DATA_SHA_OF_PRIDE_PRE_EVENT) == DONE)
+                    {
+                        DespawnLingeringCorruption();
                         me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_PACIFIED | UNIT_FLAG_NON_ATTACKABLE);
+                    }
                 });
             }
 
@@ -516,16 +759,11 @@ class boss_sha_of_pride : public CreatureScript
                     case ACTION_SWELLING_PRIDE_EXECUTE:
                         HandleExecuteSwellingPride();
                         break;
-                    case ACTION_UNLEASHED:
-                        me->SetPower(POWER_ENERGY, 0);
-                        events.CancelEvent(EVENT_IMPRISON);
-                        events.CancelEvent(EVENT_SELF_REFLECTION);
-                        events.CancelEvent(EVENT_MANIFESTATION);
-                        
-                        events.ScheduleEvent(EVENT_IMPRISON, 42 * IN_MILLISECONDS);
-                        events.ScheduleEvent(EVENT_SELF_REFLECTION, 16 * IN_MILLISECONDS);
-                        events.ScheduleEvent(EVENT_MANIFESTATION, 51 * IN_MILLISECONDS);
-                        berserkerEvents.ScheduleEvent(EVENT_GAIN_ENERGY, 1 * IN_MILLISECONDS);
+                    case ACTION_SPAWN_RIFT:
+                        // The legacy aura can request a rift without bypassing the encounter timer.
+                        if (phase == Phase::Opening && IsOwnEncounterInProgress() &&
+                            !berserkerEvents.GetNextEventTime(EVENT_SPAWN_RIFT))
+                            berserkerEvents.ScheduleEvent(EVENT_SPAWN_RIFT, RiftSpawnInterval);
                         break;
                 }
             }
@@ -544,15 +782,34 @@ class boss_sha_of_pride : public CreatureScript
                     invPrisonSpellsType.find(data)->second = 0;
             }
 
-            void DamageTaken(Unit* attacker, uint32& damage) override
+            void DamageTaken(Unit* /*attacker*/, uint32& damage) override
             {
-                if (HealthBelowPct(30) && !hasTriggered)
+                if (phase == Phase::BanishmentPending || phase == Phase::Banishment)
                 {
-                    Talk(SAY_SHA_OF_PRIDE_UNLEASHED);
-                    hasTriggered = true;
-                    berserkerEvents.CancelEvent(EVENT_GAIN_ENERGY);
-                    events.ScheduleEvent(EVENT_UNLEASHED, 0.5 * IN_MILLISECONDS);
+                    damage = 0;
+                    return;
                 }
+
+                if (phase != Phase::Opening || !damage || !IsOwnEncounterInProgress())
+                    return;
+
+                uint32 threshold = me->CountPctFromMaxHealth(30);
+                uint32 remaining = me->GetHealth() > threshold ? me->GetHealth() - threshold : 0;
+                if (damage < remaining)
+                    return;
+
+                // The core can still apply class-specific spell damage scaling after DamageTaken.
+                // Set the floor directly so an overkill hit cannot skip the intermission.
+                damage = 0;
+                phase = Phase::BanishmentPending;
+                me->SetHealth(std::max<uint32>(1, threshold));
+                me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
+            }
+
+            void DamageDealt(Unit* /*victim*/, uint32& damage, DamageEffectType type) override
+            {
+                if (type == DIRECT_DAMAGE)
+                    AddPct(damage, 30);
             }
 
             void KilledUnit(Unit* victim) override
@@ -563,29 +820,31 @@ class boss_sha_of_pride : public CreatureScript
 
             void JustEngagedWith(Unit* /*who*/) override
             {
-                _JustEngagedWith();
+                if (phase != Phase::Opening || IsOwnEncounterInProgress() || !_JustEngagedWith())
+                    return;
 
                 Talk(SAY_SHA_OF_PRIDE_AGGRO);
 
                 if (instance)
                 {
+                    instance->DoRemoveAurasDueToSpellOnPlayers(SPELL_MARK_OF_ARROGANCE);
                     instance->DoAddAuraOnPlayers(SPELL_PRIDE_BAR);
                     instance->SendEncounterUnit(ENCOUNTER_FRAME_ENGAGE, me); // Add.
                 }
 
-                events.ScheduleEvent(EVENT_MARK_OF_ARROGANCE, 33 * IN_MILLISECONDS);
                 events.ScheduleEvent(EVENT_WOUNDED_PRIDE, 10 * IN_MILLISECONDS);
                 events.ScheduleEvent(EVENT_REACHING_ATTACK, 2 * IN_MILLISECONDS); // range
 
                 berserkerEvents.ScheduleEvent(EVENT_BERSERK, 10 * MINUTE * IN_MILLISECONDS);
                 berserkerEvents.ScheduleEvent(EVENT_CHECK_EVADE, 1 * IN_MILLISECONDS);
                 HandleExecuteSwellingPride();
+                events.ScheduleEvent(EVENT_MANIFESTATION, 60 * IN_MILLISECONDS);
+                nextRiftAngle = frand(0.0f, 2.0f * float(M_PI));
+                nextRiftRing = 0;
+                berserkerEvents.ScheduleEvent(EVENT_SPAWN_RIFT, FirstRiftDelay);
 
                 if (Creature* norushen = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_NORUSHEN_2) : ObjectGuid::Empty))
                     norushen->AI()->DoAction(ACTION_START_INTRO);
-
-                if (IsHeroic())
-                    berserkerEvents.ScheduleEvent(EVENT_SPAWN_RIFT, 10 * IN_MILLISECONDS);
 
             }
 
@@ -597,13 +856,15 @@ class boss_sha_of_pride : public CreatureScript
                 summons.Summon(summon);
                 summon->setActive(true);
 
-                summon->SetInCombatWithZone();
+                if (summon->GetEntry() != NPC_RIFT_OF_CORRUPTION)
+                    summon->SetInCombatWithZone();
             }
 
             void EnterEvadeMode(EvadeReason why = EVADE_REASON_OTHER) override
             {
+                ClearBanishment();
                 _EnterEvadeMode();
-                BossAI::EnterEvadeMode();
+                BossAI::EnterEvadeMode(why);
 
                 if (instance)
                 {
@@ -637,6 +898,7 @@ class boss_sha_of_pride : public CreatureScript
 
             void JustDied(Unit* /*killer*/) override
             {
+                ClearBanishment();
                 me->RemoveAllAreasTrigger();
 
                 if (instance)
@@ -680,9 +942,23 @@ class boss_sha_of_pride : public CreatureScript
             {
                 scheduler.Update(diff);
 
-                if (!UpdateVictim())
+                if (phase == Phase::BanishmentPending ||
+                    (phase == Phase::Opening && IsOwnEncounterInProgress() && me->GetHealth() <= me->CountPctFromMaxHealth(30)))
+                {
+                    StartBanishment();
+                    return;
+                }
+
+                if (phase == Phase::Banishment)
+                {
+                    UpdateBanishment(diff);
+                    return;
+                }
+
+                if (instance ? !IsOwnEncounterInProgress() : !IsEngaged())
                     return;
 
+                UpdateAttackTarget();
                 events.Update(diff);
                 berserkerEvents.Update(diff);
 
@@ -694,13 +970,14 @@ class boss_sha_of_pride : public CreatureScript
                             DoCast(me, SPELL_BERSERK, true);
                             break;
                         case EVENT_SPAWN_RIFT:
-                            DoCast(me, SPELL_RIFT_OF_CORRUPTION_DUMMY, true);
+                            berserkerEvents.ScheduleEvent(EVENT_SPAWN_RIFT, RiftSpawnInterval);
+                            SpawnRoomRift();
                             break;
                         case EVENT_CHECK_EVADE:
-                            if (instance && instance->IsWipe(68.0f, me))
+                            if (instance && !HasPlayerInRoom())
                             {
                                 EnterEvadeMode();
-                                break;
+                                return;
                             }
 
                             berserkerEvents.ScheduleEvent(EVENT_CHECK_EVADE, 1 * IN_MILLISECONDS);
@@ -736,10 +1013,6 @@ class boss_sha_of_pride : public CreatureScript
                             Talk(SAY_SHA_OF_PRIDE_CORR_PRISON);
                             DoCast(me, SPELL_IMPRISON);
                             break;
-                        case EVENT_MARK_OF_ARROGANCE:
-                            DoCast(me, SPELL_MARK_OF_ARROGANCE);
-                            events.ScheduleEvent(EVENT_MARK_OF_ARROGANCE, 20.5 * IN_MILLISECONDS);
-                            break;
                         case EVENT_SELF_REFLECTION:
                             Talk(SAY_SHA_OF_PRIDE_SELF_REFLECT);
                             DoCast(me, SPELL_SELF_REFLECTION);
@@ -753,6 +1026,7 @@ class boss_sha_of_pride : public CreatureScript
                             }
                             else // back side always
                                 me->SummonCreature(NPC_MANIFESTATION_OF_PRIDE, manifestationSpawnPos[0], TEMPSUMMON_MANUAL_DESPAWN);
+                            events.ScheduleEvent(EVENT_MANIFESTATION, 150 * IN_MILLISECONDS);
                             break;
                         }
                         case EVENT_WOUNDED_PRIDE:
@@ -762,17 +1036,11 @@ class boss_sha_of_pride : public CreatureScript
                             events.ScheduleEvent(EVENT_WOUNDED_PRIDE, urand(16 * IN_MILLISECONDS, 18 * IN_MILLISECONDS));
                             break;
                         case EVENT_SWELLING_PRIDE:
-                            Talk(SAY_SHA_OF_PRIDE_SWEL_PRIDE);
+                            for (auto const& reference : me->GetMap()->GetPlayers())
+                                if (Player* player = reference.GetSource(); IsPlayerInShaRoom(player, me->GetHomePosition()))
+                                    me->PlayDirectSound(SwellingPrideVoice, player);
                             Talk(SAY_SHA_OF_PRIDE_SWELLING_ANN);
                             DoCast(me, SPELL_SWELLING_PRIDE);
-                            break;
-                        case EVENT_UNLEASHED:
-                            if (me->HasAura(SPELL_SELF_REFLECTION))
-                            {
-                                events.RescheduleEvent(EVENT_UNLEASHED, 1 * IN_MILLISECONDS); // issue with channeling spells
-                                break;
-                            }
-                            DoCast(me, SPELL_UNLEASHED);
                             break;
                         case EVENT_REACHING_ATTACK:
                             if (me->GetVictim() && me->GetVictim()->GetExactDist2d(me) > 24.7f)
@@ -781,12 +1049,531 @@ class boss_sha_of_pride : public CreatureScript
                             events.ScheduleEvent(EVENT_REACHING_ATTACK, 2 * IN_MILLISECONDS);
                             break;
                     }
+
+                    if (me->HasUnitState(UNIT_STATE_CASTING))
+                        return;
                 }
 
                 DoMeleeAttackIfReady();
             }
 
             private:
+                bool HasPlayerInRoom() const
+                {
+                    auto const& players = me->GetMap()->GetPlayers();
+                    return std::any_of(players.begin(), players.end(), [this](auto const& reference)
+                    {
+                        return IsPlayerInShaRoom(reference.GetSource(), me->GetHomePosition());
+                    });
+                }
+
+                void UpdateAttackTarget()
+                {
+                    // SelectVictim can enter evade on temporary threat loss. This stationary boss
+                    // uses the encounter's room check to decide when to reset.
+                    if (Unit* target = me->GetThreatManager().GetCurrentVictim())
+                        if (me->CanCreatureAttack(target))
+                        {
+                            if (me->GetVictim() != target)
+                                AttackStart(target);
+                            return;
+                        }
+
+                    for (auto const& reference : me->GetMap()->GetPlayers())
+                    {
+                        Player* player = reference.GetSource();
+                        if (IsPlayerInShaRoom(player, me->GetHomePosition()) &&
+                            me->CanSeeOrDetect(player) && me->CanCreatureAttack(player))
+                        {
+                            me->GetThreatManager().AddThreat(player, 0.0f);
+                            if (me->GetVictim() != player)
+                                AttackStart(player);
+                            return;
+                        }
+                    }
+
+                    if (me->GetVictim())
+                        me->AttackStop();
+                }
+
+                void DespawnLingeringCorruption()
+                {
+                    std::list<Creature*> trash;
+                    GetCreatureListWithEntryInGrid(trash, me, NPC_LINGERING_CORRUPTION, 100.0f);
+                    for (Creature* creature : trash)
+                        creature->DespawnOrUnsummon();
+                }
+
+                void SpawnRoomRift()
+                {
+                    Position const& center = me->GetHomePosition();
+                    float const angle = nextRiftAngle + frand(-0.12f, 0.12f);
+                    uint8 const ring = nextRiftRing;
+                    nextRiftAngle = Position::NormalizeOrientation(nextRiftAngle + RiftAngleStep);
+                    nextRiftRing = (nextRiftRing + 1) % RiftDistances.size();
+
+                    std::list<Creature*> rifts;
+                    GetCreatureListWithEntryInGrid(rifts, me, NPC_RIFT_OF_CORRUPTION, 65.0f);
+                    std::vector<GameObject*> prisonFloors;
+                    for (auto const& prison : invShaPrisonsType)
+                        if (GameObject* floor = me->FindNearestGameObject(prison.second[0], 65.0f))
+                            prisonFloors.push_back(floor);
+
+                    PathGenerator path(me);
+                    for (uint8 band = 0; band < RiftDistances.size(); ++band)
+                        for (float offset : { 0.0f, 0.32f, -0.32f, 0.70f, -0.70f, 1.20f, -1.20f })
+                        {
+                            float distance = RiftDistances[(ring + RiftDistances.size() - band) % RiftDistances.size()];
+                            float x = center.GetPositionX() + distance * std::cos(angle + offset);
+                            float y = center.GetPositionY() + distance * std::sin(angle + offset);
+                            float z = me->GetMapHeight(x, y, center.GetPositionZ() + 3.0f);
+                            if (std::abs(z - center.GetPositionZ()) > 4.0f)
+                                continue;
+
+                            Position const spot{ x, y, z, 0.0f };
+                            if (std::any_of(rifts.begin(), rifts.end(), [&spot](Creature const* rift)
+                                { return rift->GetExactDist2d(&spot) < 10.0f; }) ||
+                                std::any_of(prisonFloors.begin(), prisonFloors.end(), [&spot](GameObject const* prison)
+                                { return prison->GetExactDist2d(&spot) < 7.5f; }))
+                                continue;
+
+                            if (!me->GetMap()->isInLineOfSight(center.GetPositionX(), center.GetPositionY(),
+                                center.GetPositionZ() + 1.7f, x, y, z + 1.7f, me->GetPhaseMask(), VMAP::ModelIgnoreFlags::Nothing))
+                                continue;
+
+                            if (!path.CalculatePath(x, y, z, false, false, true) ||
+                                (path.GetPathType() & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE | PATHFIND_FARFROMPOLY_END)))
+                                continue;
+
+                            if (me->SummonCreature(NPC_RIFT_OF_CORRUPTION, spot, TEMPSUMMON_MANUAL_DESPAWN))
+                                return;
+                        }
+                }
+
+                Position MazePosition(int16 cell, float orientation = 0.0f) const
+                {
+                    float const x = MazeCellCenter(cell % MazeSide);
+                    float const y = MazeCellCenter(cell / MazeSide);
+                    float const cosine = std::cos(ShaRoomRotation);
+                    float const sine = std::sin(ShaRoomRotation);
+                    Position position{ MazeOrigin.GetPositionX() + x * cosine - y * sine,
+                        MazeOrigin.GetPositionY() + x * sine + y * cosine, MazeOrigin.GetPositionZ(),
+                        Position::NormalizeOrientation(ShaRoomRotation + orientation) };
+                    float const floor = me->GetMapHeight(position.GetPositionX(), position.GetPositionY(),
+                        position.GetPositionZ() + 3.0f, true, 12.0f);
+                    if (std::abs(floor - position.GetPositionZ()) <= 5.0f)
+                        position.m_positionZ = floor;
+                    return position;
+                }
+
+                TempSummon* SpawnMazeMarker(Creature& anchor, Position const& position, uint32 display, float scale)
+                {
+                    if (TempSummon* marker = anchor.SummonCreature(WORLD_TRIGGER, position,
+                        TEMPSUMMON_TIMED_DESPAWN, Milliseconds(MazeLifetime)))
+                    {
+                        marker->SetReactState(REACT_PASSIVE);
+                        marker->SetIsCombatDisallowed(true);
+                        marker->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_PACIFIED);
+                        marker->SetDisplayId(display);
+                        marker->SetObjectScale(scale);
+                        return marker;
+                    }
+                    return nullptr;
+                }
+
+                ObjectGuid SpawnMazeOrb(Creature& anchor, int16 cell)
+                {
+                    Position position = MazePosition(cell);
+                    position.m_positionZ += 0.9f;
+                    if (TempSummon* orb = SpawnMazeMarker(anchor, position, MazeOrbDisplay, 1.7f))
+                    {
+                        orb->SetDisableGravity(true);
+                        return orb->GetGUID();
+                    }
+                    return ObjectGuid::Empty;
+                }
+
+                Player* GetMazePlayer(ObjectGuid guid) const
+                {
+                    Player* player = ObjectAccessor::GetPlayer(*me, guid);
+                    return player && player->IsAlive() && player->HasAura(SPELL_BANISHMENT_AURA) ? player : nullptr;
+                }
+
+                void UpdateMazePatrols()
+                {
+                    for (uint8 i = 0; i < mazePatrols.size(); ++i)
+                    {
+                        MazePatrol& state = mazePatrols[i];
+                        Creature* patrol = ObjectAccessor::GetCreature(*me, state.guid);
+                        if (!patrol || patrol->IsSplineEnabled())
+                            continue;
+
+                        int16 const cell = MazeCellAt(MazeLocalPosition(patrol->GetPosition()));
+                        int16 goal = MazePatrolRoutes[i][state.nextStop];
+                        if (cell == goal)
+                        {
+                            state.nextStop = (state.nextStop + 1) % MazePatrolRoutes[i].size();
+                            goal = MazePatrolRoutes[i][state.nextStop];
+                        }
+
+                        Player* chase = nullptr;
+                        if (i == mazePatrols.size() - 1)
+                        {
+                            float nearestDistance = 42.0f;
+                            for (auto const& entry : banishedPlayers)
+                                if (Player* player = GetMazePlayer(entry.first))
+                                {
+                                    if (player->IsBeingTeleported())
+                                        continue;
+
+                                    int16 const playerCell = MazeCellAt(MazeLocalPosition(entry.second.safePosition));
+                                    float const distance = patrol->GetExactDist2d(player);
+                                    if (distance < nearestDistance && IsOpenMazeCell(playerCell))
+                                    {
+                                        chase = player;
+                                        goal = playerCell;
+                                        nearestDistance = distance;
+                                    }
+                                }
+                        }
+
+                        int16 const step = NextMazeCell(cell, goal);
+                        if (step != cell)
+                            patrol->GetMotionMaster()->MovePoint(step, MazePosition(step), false);
+                        else if (chase && cell == goal &&
+                            !CrossesMazeWall(patrol->GetPosition(), chase->GetPosition()) &&
+                            patrol->GetExactDist2d(chase) > 1.0f)
+                            patrol->GetMotionMaster()->MovePoint(cell, chase->GetPosition(), false);
+                    }
+                }
+
+                void UpdateMazeOrbs(Creature& anchor, uint32 diff)
+                {
+                    for (size_t i = 0; i < mazeOrbs.size(); ++i)
+                    {
+                        MazeOrb& orb = mazeOrbs[i];
+                        if (!orb.respawnTimer)
+                            continue;
+                        if (diff < orb.respawnTimer)
+                        {
+                            orb.respawnTimer -= diff;
+                            continue;
+                        }
+
+                        orb.guid = SpawnMazeOrb(anchor, MazeOrbCells[i]);
+                        orb.respawnTimer = orb.guid ? 0 : MazeOrbRespawn;
+                    }
+                }
+
+                void CollectMazeOrb(Creature& anchor, Player& player, BanishedPlayer& state)
+                {
+                    if (player.IsFullHealth())
+                        return;
+
+                    for (size_t i = 0; i < mazeOrbs.size(); ++i)
+                    {
+                        uint16 const mask = uint16(1u << i);
+                        if (state.collectedOrbs & mask)
+                            continue;
+
+                        MazeOrb& orb = mazeOrbs[i];
+                        Creature* marker = ObjectAccessor::GetCreature(*me, orb.guid);
+                        if (!marker || marker->GetExactDist2d(&player) > 2.5f ||
+                            std::abs(marker->GetPositionZ() - player.GetPositionZ()) > 3.0f ||
+                            CrossesMazeWall(player.GetPosition(), marker->GetPosition()))
+                            continue;
+
+                        state.collectedOrbs |= mask;
+                        uint32 const heal = player.CountPctFromMaxHealth(MazeOrbHealPct);
+                        if (SpellInfo const* healInfo = sSpellMgr->GetSpellInfo(MazeOrbHeal))
+                            anchor.HealBySpell(&player, healInfo, heal);
+                        else
+                            anchor.DealHeal(&player, heal);
+                        marker->DespawnOrUnsummon();
+                        orb.guid.Clear();
+
+                        // Each participant can use each orb once, even when running together.
+                        for (auto const& entry : banishedPlayers)
+                            if (!(entry.second.collectedOrbs & mask) && GetMazePlayer(entry.first))
+                            {
+                                orb.respawnTimer = MazeOrbRespawn;
+                                break;
+                            }
+                        return;
+                    }
+                }
+
+                void ApplyMazeDamage(Creature& anchor)
+                {
+                    SpellInfo const* spell = sSpellMgr->GetSpellInfo(SPELL_BANISHMENT_AURA);
+                    for (auto const& entry : banishedPlayers)
+                        if (Player* player = GetMazePlayer(entry.first))
+                        {
+                            uint32 const health = player->GetMaxHealth();
+                            uint32 const damage = uint32((uint64(health) * MazeDamagePct + 99) / 100);
+                            SpellNonMeleeDamage log(&anchor, player, SPELL_BANISHMENT_AURA, SPELL_SCHOOL_MASK_SHADOW);
+                            log.damage = damage;
+                            anchor.SendSpellNonMeleeDamageLog(&log);
+                            anchor.DealDamage(player, damage, nullptr, DOT, SPELL_SCHOOL_MASK_SHADOW, spell, false);
+                        }
+                }
+
+                void StartBanishment()
+                {
+                    phase = Phase::Banishment;
+                    me->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
+                    banishmentRemaining = BanishmentDuration;
+                    mazeDamageTimer = MazeDamagePeriod;
+                    wasRegenerating = me->isRegeneratingHealth();
+                    me->setRegeneratingHealth(false);
+                    me->SetReactState(REACT_PASSIVE);
+                    me->AttackStop();
+                    me->InterruptNonMeleeSpells(true);
+                    events.Reset();
+                    berserkerEvents.CancelEvent(EVENT_GAIN_ENERGY);
+                    berserkerEvents.CancelEvent(EVENT_SPAWN_RIFT);
+                    me->RemoveAurasDueToSpell(SPELL_RIFT_OF_CORRUPTION_DUMMY);
+                    me->RemoveAllAreasTrigger();
+                    summons.DespawnAll();
+
+                    Player* mazeOwner = nullptr;
+                    SpellInfo const* banishment = sSpellMgr->GetSpellInfo(SPELL_BANISHMENT_AURA);
+                    Position const entrance = MazePosition(MazeEntrance);
+                    for (auto const& reference : me->GetMap()->GetPlayers())
+                    {
+                        Player* player = reference.GetSource();
+                        if (!IsPlayerInShaRoom(player, me->GetHomePosition()))
+                            continue;
+
+                        Aura* aura = player->AddAura(banishment, BanishmentAuraEffects, player);
+                        if (!aura)
+                            continue;
+
+                        // Leave time for the server to return the player before the phase aura expires.
+                        uint32 const auraDuration = BanishmentDuration + 2 * IN_MILLISECONDS;
+                        aura->SetMaxDuration(auraDuration);
+                        aura->SetDuration(auraDuration);
+
+                        RemoveOpeningDebuffs(player);
+                        BanishedPlayer& state = banishedPlayers[player->GetGUID()];
+                        state.returnPosition = player->GetPosition();
+                        state.safePosition = entrance;
+                        player->NearTeleportTo(entrance.GetPositionX(), entrance.GetPositionY(), entrance.GetPositionZ(), entrance.GetOrientation());
+
+                        if (!mazeOwner)
+                            mazeOwner = player;
+                    }
+
+                    if (!mazeOwner)
+                    {
+                        EnterEvadeMode();
+                        return;
+                    }
+
+                    TempSummon* anchor = mazeOwner->SummonCreature(WORLD_TRIGGER, MazePosition(MazeCell(7, 7)),
+                        TEMPSUMMON_TIMED_DESPAWN, Milliseconds(MazeLifetime));
+                    if (!anchor)
+                    {
+                        EnterEvadeMode();
+                        return;
+                    }
+
+                    mazeAnchor = anchor->GetGUID();
+                    anchor->SetReactState(REACT_PASSIVE);
+                    me->SetVisible(false);
+
+                    for (int16 cell = 0; cell < MazeCellCount; ++cell)
+                        if (!IsOpenMazeCell(cell))
+                            if (TempSummon* marker = SpawnMazeMarker(*anchor, MazePosition(cell), MazeWallDisplay, 1.0f))
+                                mazeWalls.push_back(marker->GetGUID());
+
+                    for (size_t i = 0; i < mazeOrbs.size(); ++i)
+                    {
+                        mazeOrbs[i].guid = SpawnMazeOrb(*anchor, MazeOrbCells[i]);
+                        if (!mazeOrbs[i].guid)
+                            mazeOrbs[i].respawnTimer = MazeOrbRespawn;
+                    }
+
+                    for (uint8 i = 0; i < mazePatrols.size(); ++i)
+                        if (TempSummon* patrol = anchor->SummonCreature(EtherealCorruption,
+                            MazePosition(MazePatrolRoutes[i][0]), TEMPSUMMON_TIMED_DESPAWN, Milliseconds(MazeLifetime)))
+                        {
+                            patrol->setActive(true);
+                            patrol->SetReactState(REACT_PASSIVE);
+                            patrol->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_PACIFIED);
+                            patrol->SetSpeed(MOVE_RUN, i == mazePatrols.size() - 1 ? 0.80f : 0.65f, true);
+                            mazePatrols[i].guid = patrol->GetGUID();
+                        }
+
+                    mazeCheckTimer = 0;
+                }
+
+                void UpdateBanishment(uint32 diff)
+                {
+                    Creature* anchor = ObjectAccessor::GetCreature(*me, mazeAnchor);
+                    if (!anchor)
+                    {
+                        EnterEvadeMode();
+                        return;
+                    }
+
+                    uint32 const elapsed = std::min(diff, banishmentRemaining);
+                    uint32 damageElapsed = elapsed;
+                    while (damageElapsed >= mazeDamageTimer)
+                    {
+                        damageElapsed -= mazeDamageTimer;
+                        mazeDamageTimer = MazeDamagePeriod;
+                        ApplyMazeDamage(*anchor);
+                    }
+                    mazeDamageTimer -= damageElapsed;
+
+                    if (elapsed == banishmentRemaining)
+                    {
+                        FinishBanishment();
+                        return;
+                    }
+                    banishmentRemaining -= elapsed;
+
+                    UpdateMazeOrbs(*anchor, elapsed);
+                    for (auto& entry : banishedPlayers)
+                    {
+                        entry.second.contactCooldown -= std::min(elapsed, entry.second.contactCooldown);
+                        entry.second.wallRecovery -= std::min(elapsed, entry.second.wallRecovery);
+                    }
+
+                    if (diff < mazeCheckTimer)
+                    {
+                        mazeCheckTimer -= diff;
+                        return;
+                    }
+
+                    mazeCheckTimer = 100;
+                    UpdateMazePatrols();
+                    bool anyAlive = false;
+                    for (auto& entry : banishedPlayers)
+                    {
+                        Player* player = GetMazePlayer(entry.first);
+                        if (!player)
+                            continue;
+
+                        anyAlive = true;
+                        BanishedPlayer& state = entry.second;
+                        if (player->IsBeingTeleported() || state.wallRecovery)
+                            continue;
+
+                        Position const position = player->GetPosition();
+                        if (CrossesMazeWall(state.safePosition, position))
+                        {
+                            float speed = std::max(15.0f, player->GetExactDist2d(&state.safePosition) * 5.0f);
+                            player->GetMotionMaster()->MoveJump(state.safePosition, speed, 2.0f);
+                            state.wallRecovery = 350;
+                            continue;
+                        }
+                        state.safePosition = position;
+
+                        CollectMazeOrb(*anchor, *player, state);
+                        if (state.contactCooldown)
+                            continue;
+
+                        for (MazePatrol const& patrolState : mazePatrols)
+                            if (Creature* patrol = ObjectAccessor::GetCreature(*me, patrolState.guid))
+                                if (patrol->GetExactDist2d(player) <= 2.8f &&
+                                    !CrossesMazeWall(patrol->GetPosition(), position))
+                                {
+                                    uint32 damage = player->CountPctFromMaxHealth(35);
+                                    if (sSpellMgr->GetSpellInfo(EtherealCorruptionDamage))
+                                        patrol->SpellNonMeleeDamageLog(player, EtherealCorruptionDamage, damage);
+                                    else
+                                        patrol->DealDamage(player, damage, nullptr, SPELL_DIRECT_DAMAGE, SPELL_SCHOOL_MASK_SHADOW, nullptr, false);
+                                    state.contactCooldown = 2 * IN_MILLISECONDS;
+                                    break;
+                                }
+                    }
+
+                    if (!anyAlive)
+                        EnterEvadeMode();
+                }
+
+                void RemoveOpeningDebuffs(Player* player)
+                {
+                    for (uint32 spell : { SPELL_MARK_OF_ARROGANCE, SPELL_WOUNDED_PRIDE, SPELL_AURA_OF_PRIDE,
+                                         SPELL_PROJECTION_DUMMY, SPELL_WEAKENED_RESOLVE, SPELL_REACHING_ATTACK })
+                        player->RemoveAurasDueToSpell(spell);
+                }
+
+                void ClearBanishment()
+                {
+                    for (ObjectGuid guid : mazeWalls)
+                        if (Creature* marker = ObjectAccessor::GetCreature(*me, guid))
+                            marker->DespawnOrUnsummon();
+                    mazeWalls.clear();
+
+                    for (MazePatrol& state : mazePatrols)
+                    {
+                        if (Creature* patrol = ObjectAccessor::GetCreature(*me, state.guid))
+                            patrol->DespawnOrUnsummon();
+                        state = {};
+                    }
+
+                    for (MazeOrb& state : mazeOrbs)
+                    {
+                        if (Creature* orb = ObjectAccessor::GetCreature(*me, state.guid))
+                            orb->DespawnOrUnsummon();
+                        state = {};
+                    }
+
+                    if (Creature* anchor = ObjectAccessor::GetCreature(*me, mazeAnchor))
+                        anchor->DespawnOrUnsummon();
+                    if (mazeAnchor)
+                        me->SetVisible(true);
+                    mazeAnchor.Clear();
+
+                    for (auto const& entry : banishedPlayers)
+                        if (Player* player = ObjectAccessor::GetPlayer(*me, entry.first))
+                        {
+                            player->RemoveAurasDueToSpell(SPELL_BANISHMENT_AURA);
+                            Position const& previous = entry.second.returnPosition;
+                            player->NearTeleportTo(previous.GetPositionX(), previous.GetPositionY(), previous.GetPositionZ(), previous.GetOrientation());
+                        }
+
+                    banishedPlayers.clear();
+                    if (banishmentRemaining)
+                        me->setRegeneratingHealth(wasRegenerating);
+                    banishmentRemaining = 0;
+
+                    if (phase == Phase::BanishmentPending || phase == Phase::Banishment)
+                        me->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
+                }
+
+                void FinishBanishment()
+                {
+                    bool anyAlive = false;
+                    for (auto const& entry : banishedPlayers)
+                        if (Player* player = GetMazePlayer(entry.first))
+                        {
+                            player->SetPower(POWER_ALTERNATE_POWER, 0);
+                            anyAlive = true;
+                        }
+
+                    if (!anyAlive)
+                    {
+                        EnterEvadeMode();
+                        return;
+                    }
+
+                    ClearBanishment();
+                    phase = Phase::Unleashed;
+                    me->SetReactState(REACT_DEFENSIVE);
+                    DoZoneInCombat();
+                    Talk(SAY_SHA_OF_PRIDE_UNLEASHED);
+                    DoCast(me, SPELL_UNLEASHED, true);
+                    if (Creature* norushen = ObjectAccessor::GetCreature(*me, instance ? instance->GetGuidData(NPC_NORUSHEN_2) : ObjectGuid::Empty))
+                        if (norushen->IsAlive())
+                            me->Kill(norushen, false);
+                    HandleExecuteSwellingPride();
+                    events.ScheduleEvent(EVENT_REACHING_ATTACK, 2 * IN_MILLISECONDS);
+                }
+
                 void SetEmptyPrisonSpellId()
                 {
                     // In 10 ppl mode always using I and III prisons
@@ -828,10 +1615,12 @@ class boss_sha_of_pride : public CreatureScript
 
                 void HandleExecuteSwellingPride()
                 {
-                    events.ScheduleEvent(EVENT_IMPRISON, 51 * IN_MILLISECONDS);
-                    events.ScheduleEvent(EVENT_SELF_REFLECTION, 25 * IN_MILLISECONDS);
-                    events.ScheduleEvent(EVENT_MANIFESTATION, 60 * IN_MILLISECONDS);
-                    berserkerEvents.ScheduleEvent(EVENT_GAIN_ENERGY, 1 * IN_MILLISECONDS);
+                    if (phase == Phase::BanishmentPending || phase == Phase::Banishment)
+                        return;
+
+                    me->SetPower(POWER_ENERGY, 0);
+                    energyGainTick = 0;
+                    berserkerEvents.RescheduleEvent(EVENT_GAIN_ENERGY, 1 * IN_MILLISECONDS);
                 }
         };
 
@@ -849,8 +1638,14 @@ struct npc_manifestation_of_pride : public ScriptedAI
     TaskScheduler scheduler;
     EventMap events;
 
+    static constexpr int32 FirstMockingBlastDamage = 50000;
+    static constexpr int32 MockingBlastDamageStep = 25000;
+    int32 nextMockingBlastDamage = FirstMockingBlastDamage;
+
     void Reset() override
     {
+        scheduler.CancelAll();
+        nextMockingBlastDamage = FirstMockingBlastDamage;
         DoCast(me, SPELL_MANIFESTATION_SPAWN);
         me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
         events.Reset();
@@ -879,8 +1674,17 @@ struct npc_manifestation_of_pride : public ScriptedAI
             DoStartNoMovement(target);
     }
 
+    void DoAction(int32 action) override
+    {
+        if (action == ACTION_MOCKING_BLAST_COMPLETED)
+            nextMockingBlastDamage += MockingBlastDamageStep;
+    }
+
     void CastInterrupted(SpellInfo const* spell) override
     {
+        if (spell->Id != SPELL_MOCKING_BLAST)
+            return;
+
         events.RescheduleEvent(EVENT_MOCKING_BLAST, 6 * IN_MILLISECONDS);
 
         if (Unit* vict = me->GetVictim())
@@ -914,7 +1718,7 @@ struct npc_manifestation_of_pride : public ScriptedAI
                         DoStartNoMovement(vict);
                 }
 
-                DoCast(me, SPELL_MOCKING_BLAST);
+                me->CastCustomSpell(SPELL_MOCKING_BLAST, SPELLVALUE_BASE_POINT0, nextMockingBlastDamage, me, false);
                 events.ScheduleEvent(EVENT_MOCKING_BLAST, urand(4 * IN_MILLISECONDS, 5 * IN_MILLISECONDS));
             }
             break;
@@ -973,17 +1777,97 @@ struct npc_rift_of_corruption : public ScriptedAI
 {
     npc_rift_of_corruption(Creature* creature) : ScriptedAI(creature) { }
 
-    void Reset() override
+    static constexpr uint32 VisualDuration = 4 * IN_MILLISECONDS;
+
+    bool closed = false;
+    uint32 checkTimer = 250;
+    uint32 visualTimer = 250;
+
+    static bool CanClose(Player const* player)
     {
-        me->SetDisplayFromModel(0);
-        DoCast(me, SPELL_RIFT_OF_CORRUPTION_VIS);
-        DoCast(me, SPELL_BOLT_OF_CORRUPTION_DUMMY);
-        DoCast(me, SPELL_RIFT_OF_CORRUPTION_AT);
+        return player && player->IsAlive() && !player->IsGameMaster() &&
+            !player->HasAura(SPELL_WEAKENED_RESOLVE) && !player->HasAura(SPELL_BANISHMENT_AURA);
     }
 
-    void DamageTaken(Unit* attacker, uint32& damage) override
+    void Reset() override
+    {
+        closed = false;
+        checkTimer = 250;
+        visualTimer = 250;
+        me->SetReactState(REACT_PASSIVE);
+        me->SetDisplayFromModel(0);
+        me->SetObjectScale(0.15f);
+        me->RemoveAurasDueToSpell(SPELL_RIFT_OF_CORRUPTION_VIS);
+        me->RemoveAurasDueToSpell(SPELL_RIFT_OF_CORRUPTION_IDLE);
+        me->RemoveAurasDueToSpell(SPELL_RIFT_OF_CORRUPTION_GLOW);
+        DoCast(me, SPELL_BOLT_OF_CORRUPTION_DUMMY, true);
+        DoCast(me, SPELL_RIFT_OF_CORRUPTION_AT, true);
+    }
+
+    void DamageTaken(Unit* /*attacker*/, uint32& damage) override
     {
         damage = 0;
+    }
+
+    void SetGUID(ObjectGuid guid, int32 action) override
+    {
+        if (action == ACTION_CLOSE_RIFT)
+            Close(ObjectAccessor::GetPlayer(*me, guid));
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (closed)
+            return;
+
+        if (diff >= visualTimer)
+        {
+            me->SendPlaySpellVisualKit(VISUAL_KIT_DIMENSIONAL_PUNCTURE, VisualDuration, 0);
+            visualTimer = VisualDuration;
+        }
+        else
+            visualTimer -= diff;
+
+        if (diff < checkTimer)
+        {
+            checkTimer -= diff;
+            return;
+        }
+
+        checkTimer = 250;
+        // The native area trigger handles the usual entry. This also covers databases
+        // without the scripted trigger binding and players already standing on it.
+        for (auto const& reference : me->GetMap()->GetPlayers())
+        {
+            Player* player = reference.GetSource();
+            if (CanClose(player) && me->GetExactDist2d(player) <= 2.5f)
+            {
+                Close(player);
+                return;
+            }
+        }
+    }
+
+    void Close(Player* player)
+    {
+        if (closed || !CanClose(player))
+            return;
+
+        closed = true;
+        me->RemoveAurasDueToSpell(SPELL_BOLT_OF_CORRUPTION_DUMMY);
+        DoCast(me, SPELL_COLLAPSING_RIFT, true);
+        DoCast(player, SPELL_WEAKENED_RESOLVE, true);
+        if (Aura* aura = player->GetAura(SPELL_WEAKENED_RESOLVE))
+        {
+            int32 duration = (IsSoloAtShaOfPride(me) ? 4 : 8) * IN_MILLISECONDS;
+            aura->SetMaxDuration(duration);
+            aura->SetDuration(duration);
+        }
+
+        if (!player->HasAura(SPELL_GIFT_OF_THE_TITANS_DPS) && !player->HasAura(SPELL_GIFT_OF_THE_TITANS_HEAL))
+            player->ModifyPower(POWER_ALTERNATE_POWER, 5);
+
+        me->DespawnOrUnsummon(500);
     }
 };
 
@@ -1029,24 +1913,18 @@ class spell_sha_of_pride_swelling_pride : public SpellScript
 
             // Trigger Additional effect of swelling pride
             std::list<Player*> targets;
-            GetPlayerListInGrid(targets, caster, 500.0f);
+            GetPlayerListInGrid(targets, caster, 80.0f);
 
-            for (auto&& itr : targets)
+            for (Player* itr : targets)
             {
-                uint32 power = itr->GetPower(POWER_ALTERNATE_POWER) + 5;
+                if (!itr->IsAlive() || itr->IsGameMaster() || itr->HasAura(SPELL_BANISHMENT_AURA))
+                    continue;
+
+                uint32 power = itr->GetPower(POWER_ALTERNATE_POWER);
 
                 // Trigger Specific if pride higher than 25 or equal
                 if (power >= 25 && power < 50) // Bursting Pride
                     caster->CastSpell(itr, SPELL_BURSTING_PRIDE, true);
-
-                if (power >= 50 && power < 75) // Projection
-                {
-                    itr->CastSpell(itr, SPELL_PROJECTION_DUMMY, true);
-
-                    // projection should`ve around
-                    GetPositionWithDistInOrientation(itr, frand(5.0f, 10.0f), frand(0.0f, 2 * M_PI), x, y);
-                    itr->CastSpell(x, y, itr->GetPositionZ(), SPELL_PROJECTION_MISSLE, true);
-                }
 
                 if (power >= 75 && power < 100) // Aura of Pride
                     caster->CastSpell(itr, SPELL_AURA_OF_PRIDE, true);
@@ -1054,23 +1932,40 @@ class spell_sha_of_pride_swelling_pride : public SpellScript
                 if (power > 99 && !itr->HasAura(SPELL_OVERCOME_CHARMED)) // Overcome Charm
                     caster->CastSpell(itr, SPELL_OVERCOME_CHARMED, true);
                 
-                if (!itr->HasAura(SPELL_OVERCOME_CHARMED))
-                    itr->SetUInt64Value(UNIT_FIELD_CHARMED_BY, 71734);
-
-                    
-
-                // Gain Power after effect
                 if (!itr->HasAura(SPELL_GIFT_OF_THE_TITANS_DPS) && !itr->HasAura(SPELL_GIFT_OF_THE_TITANS_HEAL))
-                    itr->SetPower(POWER_ALTERNATE_POWER, power);
+                    itr->ModifyPower(POWER_ALTERNATE_POWER, 5);
             }
         }
     }
 
-    private:
-        float x, y;
+    void ReduceDamage()
+    {
+        Player* player = GetHitPlayer();
+        int32 damage = GetHitDamage();
+        if (!player || damage <= 0)
+            return;
+
+        Unit* caster = GetCaster();
+        if (IsSoloAtShaOfPride(caster))
+        {
+            float cap = float(player->CountPctFromMaxHealth(80));
+
+            // AoE avoidance has already modified the hit. Scale the solo cap by the same factors.
+            if (GetSpellInfo()->Effects[EFFECT_0].IsAffectedByAvoidance(false, caster))
+            {
+                cap *= player->GetTotalAuraMultiplier(SPELL_AURA_MOD_AOE_DAMAGE_AVOIDANCE);
+                if (caster->GetTypeId() == TYPEID_UNIT)
+                    cap *= player->GetTotalAuraMultiplier(SPELL_AURA_MOD_CREATURE_AOE_DAMAGE_AVOIDANCE);
+            }
+            damage = std::min(damage, int32(cap));
+        }
+
+        SetHitDamage(CalculatePct(damage, 75));
+    }
 
     void Register() override
     {
+        OnHit += SpellHitFn(spell_sha_of_pride_swelling_pride::ReduceDamage);
         AfterCast += SpellCastFn(spell_sha_of_pride_swelling_pride::HandleAfterCast);
     }
 };
@@ -1339,6 +2234,13 @@ class spell_sha_of_pride_mocking_blast : public SpellScript
         }
     }
 
+    void AdvanceDamage()
+    {
+        if (Creature* caster = GetCaster()->ToCreature())
+            if (caster->GetEntry() == NPC_MANIFESTATION_OF_PRIDE)
+                caster->AI()->DoAction(ACTION_MOCKING_BLAST_COMPLETED);
+    }
+
     void SelectTargets(std::list<WorldObject*>& targets)
     {
         m_targets = targets;
@@ -1357,6 +2259,7 @@ class spell_sha_of_pride_mocking_blast : public SpellScript
 
     void Register() override
     {
+        AfterCast += SpellCastFn(spell_sha_of_pride_mocking_blast::AdvanceDamage);
         OnEffectHitTarget += SpellEffectFn(spell_sha_of_pride_mocking_blast::HandleOnEffectHit, EFFECT_0, SPELL_EFFECT_SCHOOL_DAMAGE);
         OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_sha_of_pride_mocking_blast::SelectTargets, EFFECT_0, TARGET_UNIT_SRC_AREA_ENEMY);
     }
@@ -1998,42 +2901,83 @@ class spell_sha_of_pride_unstable_corruption : public AuraScript
 {
     PrepareAuraScript(spell_sha_of_pride_unstable_corruption);
 
-    void OnTick(AuraEffect const* aurEff)
+    void SetInterval(AuraEffect const* /*effect*/, bool& /*periodic*/, int32& amplitude)
     {
-        if (Unit* owner = GetOwner()->ToUnit())
+        amplitude = 2000;
+    }
+
+    void OnTick(AuraEffect const* /*effect*/)
+    {
+        PreventDefaultAction();
+        Unit* rift = GetOwner()->ToUnit();
+        if (!rift)
+            return;
+
+        InstanceScript* script = rift->GetInstanceScript();
+        if (!script || script->GetBossState(DATA_SHA_OF_PRIDE) != IN_PROGRESS)
+            return;
+
+        Creature* boss = ObjectAccessor::GetCreature(*rift, script->GetGuidData(DATA_SHA_OF_PRIDE));
+        SpellInfo const* bolt = sSpellMgr->GetSpellInfo(SPELL_BOLT_OF_CORRUPTION_MIS, rift->GetMap()->GetDifficulty());
+        if (!boss || !bolt)
+            return;
+
+        float angle = frand(0.0f, 2.0f * float(M_PI));
+        FireBolt(rift, bolt, boss->GetHomePosition(), angle);
+        FireBolt(rift, bolt, boss->GetHomePosition(), angle + frand(2.0f, 4.3f));
+    }
+
+    void FireBolt(Unit* rift, SpellInfo const* bolt, Position const& center, float angle)
+    {
+        float distance = 30.0f * std::sqrt(frand(0.0f, 1.0f));
+        float x = center.GetPositionX() + distance * std::cos(angle);
+        float y = center.GetPositionY() + distance * std::sin(angle);
+        float z = center.GetPositionZ();
+        rift->UpdateAllowedPositionZ(x, y, z);
+        Position impact = { x, y, z };
+
+        SpellCastTargets targets;
+        targets.SetDst(impact);
+        if (bolt->GetExplicitTargetMask() & TARGET_FLAG_UNIT_MASK)
         {
-            // No spell selector for these
-            std::list<Player*> targets, tempTargets;
-            GetPlayerListInGrid(targets, owner, 200.0f);
-            tempTargets = targets;
-
-            // Try not select players with gift of titans
-            targets.remove_if(TankSpecTargetSelector());
-            targets.remove_if([=](Player* target) { return target && (target->HasAura(SPELL_GIFT_OF_THE_TITANS_DPS) || target->HasAura(SPELL_GIFT_OF_THE_TITANS_HEAL)); });
-
-            if (targets.empty())
+            // Some client data defines the bolt as a unit-targeted missile.
+            // Use an invisible target at the chosen floor position.
+            if (!bolt->HasAttribute(SPELL_ATTR3_ONLY_TARGET_PLAYERS))
             {
-                targets.clear();
+                if (TempSummon* anchor = rift->SummonCreature(WORLD_TRIGGER, impact, TEMPSUMMON_TIMED_DESPAWN, Seconds(6)))
+                {
+                    if (bolt->CheckExplicitTarget(rift, anchor) == SPELL_CAST_OK &&
+                        bolt->CheckTarget(rift, anchor, false) == SPELL_CAST_OK)
+                    {
+                        targets.SetUnitTarget(anchor);
+                        rift->CastSpell(targets, bolt, nullptr, TRIGGERED_FULL_MASK);
+                        return;
+                    }
 
-                for (auto&& itr : tempTargets)
-                    targets.push_back(itr);
-
-                if (targets.empty()) // no available targets
-                    return;
-
-                if (Player* riftTarget = Trinity::Containers::SelectRandomContainerElement(targets))
-                    owner->CastSpell(riftTarget, SPELL_BOLT_OF_CORRUPTION_MIS, false);
-
-                return;
+                    anchor->DespawnOrUnsummon();
+                }
             }
 
-            if (Player* riftTarget = Trinity::Containers::SelectRandomContainerElement(targets))
-                owner->CastSpell(riftTarget, SPELL_BOLT_OF_CORRUPTION_MIS, false);
+            // Preserve a floor impact when the missile cannot target a dummy.
+            uint32 visual = bolt->SpellVisual[0] ? bolt->SpellVisual[0] : bolt->SpellVisual[1];
+            float speed = bolt->Speed > 0.0f ? bolt->Speed : 20.0f;
+            if (visual)
+                rift->SendPlaySpellVisual(visual, x, y, z, speed);
+
+            uint32 travel = std::max<uint32>(500, uint32(1000.0f * rift->GetExactDist(&impact) / speed));
+            rift->Schedule(Milliseconds(travel), [impact](Unit* source)
+            {
+                source->CastSpell(impact.GetPositionX(), impact.GetPositionY(), impact.GetPositionZ(), SPELL_BOLT_OF_CORRUPTION, true);
+            });
+            return;
         }
+
+        rift->CastSpell(targets, bolt, nullptr, TRIGGERED_FULL_MASK);
     }
 
     void Register() override
     {
+        DoEffectCalcPeriodic += AuraEffectCalcPeriodicFn(spell_sha_of_pride_unstable_corruption::SetInterval, EFFECT_0, SPELL_AURA_PERIODIC_TRIGGER_SPELL);
         OnEffectPeriodic += AuraEffectPeriodicFn(spell_sha_of_pride_unstable_corruption::OnTick, EFFECT_0, SPELL_AURA_PERIODIC_TRIGGER_SPELL);
     }
 };
@@ -2042,6 +2986,12 @@ class spell_sha_of_pride_unstable_corruption : public AuraScript
 class spell_sha_of_pride_unstable_corruption_eff : public SpellScript
 {
     PrepareSpellScript(spell_sha_of_pride_unstable_corruption_eff);
+
+    void SetPoolDamage()
+    {
+        if (GetCaster()->GetEntry() == NPC_RIFT_OF_CORRUPTION && GetHitDamage() > 0)
+            SetHitDamage(300000);
+    }
 
     void HandleOnEffectHit(SpellEffIndex effIdx)
     {
@@ -2052,6 +3002,7 @@ class spell_sha_of_pride_unstable_corruption_eff : public SpellScript
 
     void Register() override
     {
+        OnHit += SpellHitFn(spell_sha_of_pride_unstable_corruption_eff::SetPoolDamage);
         OnEffectHitTarget += SpellEffectFn(spell_sha_of_pride_unstable_corruption_eff::HandleOnEffectHit, EFFECT_0, SPELL_EFFECT_SCHOOL_DAMAGE);
     }
 };
@@ -2061,19 +3012,12 @@ class spell_sha_of_pride_rift_of_corruption : public AuraScript
 {
     PrepareAuraScript(spell_sha_of_pride_rift_of_corruption);
 
-    void OnTick(AuraEffect const* aurEff)
+    void OnTick(AuraEffect const* /*aurEff*/)
     {
-        if (Unit* owner = GetOwner()->ToUnit())
-        {
-            GetPositionWithDistInOrientation(owner, frand(45.0f, 65.0f), frand(0.0f, 2 * M_PI), x, y);
-            float z = owner->GetPositionZ();
-            owner->UpdateAllowedPositionZ(x, y, z);
-            owner->SummonCreature(NPC_RIFT_OF_CORRUPTION, x, y, z, 0.0f, TEMPSUMMON_MANUAL_DESPAWN);
-        }
+        if (Creature* owner = GetOwner()->ToCreature())
+            if (owner->GetEntry() == NPC_SHA_OF_PRIDE)
+                owner->AI()->DoAction(ACTION_SPAWN_RIFT);
     }
-
-    private:
-        float x, y;
 
     void Register() override
     {
@@ -2086,25 +3030,13 @@ class sat_sha_of_pride_rift_of_corruption : public IAreaTriggerOnce
 {
     bool CheckTriggering(WorldObject* object) override
     {
-        return object && object->ToPlayer() && object->ToPlayer()->IsAlive() && !object->ToPlayer()->HasAura(SPELL_WEAKENED_RESOLVE) && object->ToPlayer()->GetPower(POWER_ALTERNATE_POWER) != 100;
+        return object && npc_rift_of_corruption::CanClose(object->ToPlayer());
     }
 
     void OnTrigger(WorldObject* target) override
     {
-        if (Unit* caster = GetCaster())
-        {
-            if (Player* itr = target->ToPlayer())
-            {
-                caster->RemoveAllAuras();
-                caster->CastSpell(caster, SPELL_COLLAPSING_RIFT, true);
-                caster->CastSpell(itr, SPELL_WEAKENED_RESOLVE, true);
-
-                if (itr->HasAura(SPELL_GIFT_OF_THE_TITANS_DPS) || itr->HasAura(SPELL_GIFT_OF_THE_TITANS_HEAL))
-                    return;
-
-                itr->SetPower(POWER_ALTERNATE_POWER, itr->GetPower(POWER_ALTERNATE_POWER) + 5);
-            }
-        }
+        if (Creature* caster = GetCaster() ? GetCaster()->ToCreature() : nullptr)
+            caster->AI()->SetGUID(target->GetGUID(), ACTION_CLOSE_RIFT);
     }
 };
 

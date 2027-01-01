@@ -1076,7 +1076,7 @@ struct npc_lingering_corruption : public customCreatureAI
 
     void JustDied(Unit* /*killer*/) override
     {
-        DoCast(me, SPELL_CORRUPTED_TOUCH);
+        //DoCast(me, SPELL_CORRUPTED_TOUCH);
     }
 
     void UpdateAI(uint32 diff) override
