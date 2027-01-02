@@ -43,6 +43,7 @@ static std::vector<DoorData> const doorData =
     { GO_NORUSHEN_EXIT,                DATA_NORUSHEN,               DOOR_TYPE_PASSAGE, BOUNDARY_NONE },
     { GO_PRIDE_ENTRANCE,               DATA_SHA_OF_PRIDE,           DOOR_TYPE_ROOM,    BOUNDARY_NONE },
     { GO_JUGGERNAUT_WIND_DOOR,         DATA_IRON_JUGGERNAUT,        DOOR_TYPE_ROOM,    BOUNDARY_NONE },
+    { GO_THE_GATES_OF_ORGRIMMAR,       DATA_IRON_JUGGERNAUT,        DOOR_TYPE_PASSAGE, BOUNDARY_NONE },
     { GO_NAZGRIM_ENTRY_DOOR,           DATA_GENERAL_NAZGRIM,        DOOR_TYPE_ROOM,    BOUNDARY_NONE },
     { GO_NAZGRIM_EXIT_DOOR,            DATA_GENERAL_NAZGRIM,        DOOR_TYPE_PASSAGE, BOUNDARY_NONE },
     { GO_NORUSHEN_LIGHT_CONTAIN_WALL1, DATA_NORUSHEN,               DOOR_TYPE_ROOM,    BOUNDARY_NONE },
@@ -86,6 +87,7 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
             std::vector<ObjectGuid> galakrasIntruderGUIDs;
             std::set<ObjectGuid> galakrasBeachTrashGUIDs;
             std::set<uint32> destroyedBeachCannons;
+            std::set<ObjectGuid> orgrimmarGateGrunts;
             std::vector<ObjectGuid> korkronBarrackGUIDs;
             std::vector<ObjectGuid> korkronPrisonerGUIDs;
             std::vector<ObjectGuid> theramoreCitizenGUIDs;
@@ -253,6 +255,7 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                 galakrasIntruderGUIDs.clear();
                 galakrasBeachTrashGUIDs.clear();
                 destroyedBeachCannons.clear();
+                orgrimmarGateGrunts.clear();
                 korkronBarrackGUIDs.clear();
                 korkronPrisonerGUIDs.clear();
                 theramoreCitizenGUIDs.clear();
@@ -843,6 +846,14 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                         break;
                     case NPC_NAZGRIM_PRE_EVENT:
                         nazgrimPreEventGUID = creature->GetGUID();
+                        if (ironJuggernautPastEvent == SPECIAL)
+                            HideIronJuggernautOutroActor(creature);
+                        break;
+                    case NPC_KORKRON_GRUNT:
+                        if (ironJuggernautPastEvent == SPECIAL)
+                            HideIronJuggernautOutroActor(creature);
+                        else
+                            orgrimmarGateGrunts.insert(creature->GetGUID());
                         break;
                     case NPC_TYRANDE:
                         tyrandeGUID = creature->GetGUID();
@@ -1135,8 +1146,70 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                 return false;
             }
 
+            static void HideIronJuggernautOutroActor(Creature* creature)
+            {
+                creature->SetReactState(REACT_PASSIVE);
+                creature->SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_NOT_SELECTABLE | UNIT_FLAG_PACIFIED);
+                creature->SetVisible(false);
+            }
+
+            void UpdateIronJuggernautOutro()
+            {
+                if (GetBossState(DATA_IRON_JUGGERNAUT) != DONE || ironJuggernautPastEvent == IN_PROGRESS || ironJuggernautPastEvent == SPECIAL)
+                    return;
+
+                Creature* tyrande = instance->GetCreature(tyrandeGUID);
+                if (!tyrande || !tyrande->IsAlive() || !tyrande->IsAIEnabled)
+                    return;
+
+                for (auto const& reference : instance->GetPlayers())
+                {
+                    Player* player = reference.GetSource();
+                    if (!player || !player->IsInWorld() || !tyrande->IsWithinDistInMap(player, 160.0f))
+                        continue;
+
+                    ironJuggernautPastEvent = IN_PROGRESS;
+                    tyrande->setActive(true, ActiveFlags::ScriptPassive);
+                    if (Creature* voljin = instance->GetCreature(voljinGUID); voljin && voljin->IsAlive() && voljin->IsAIEnabled)
+                    {
+                        voljin->setActive(true, ActiveFlags::ScriptPassive);
+                        voljin->AI()->DoAction(ACTION_IRON_JUGGERNAUT_DEFEAT);
+                    }
+                    else
+                        tyrande->AI()->DoAction(ACTION_START_INTRO);
+                    break;
+                }
+            }
+
+            void FinishIronJuggernautOutro()
+            {
+                Creature* tyrande = instance->GetCreature(tyrandeGUID);
+                for (ObjectGuid guid : orgrimmarGateGrunts)
+                    if (Creature* grunt = instance->GetCreature(guid))
+                    {
+                        if (tyrande && grunt->IsAlive())
+                            tyrande->Kill(grunt, false);
+
+                        if (grunt->IsAlive())
+                            HideIronJuggernautOutroActor(grunt);
+                        else
+                        {
+                            grunt->SetRespawnTime(WEEK);
+                            grunt->DespawnOrUnsummon(3 * IN_MILLISECONDS);
+                        }
+                    }
+
+                orgrimmarGateGrunts.clear();
+                if (tyrande)
+                    tyrande->setActive(false, ActiveFlags::ScriptPassive);
+                if (Creature* voljin = instance->GetCreature(voljinGUID))
+                    voljin->setActive(false, ActiveFlags::ScriptPassive);
+            }
+
             void Update(uint32 diff) override
             {
+                UpdateIronJuggernautOutro();
+
                 if (galakrasBeachRetreatTimer)
                 {
                     if (galakrasBeachRetreatTimer > diff)
@@ -1254,9 +1327,7 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                         break;
                     case GO_THE_GATES_OF_ORGRIMMAR:
                         orgrimmarGatesGUID = go->GetGUID();
-
-                        if (GetData(DATA_IRON_JUGGERNAUT_PAST_EVENT) == DONE)
-                            HandleGameObject(ObjectGuid::Empty, true, go);
+                        AddDoor(go, true);
                         break;
                     case GO_REX_DOOR:
                         rexDoorGUID = go->GetGUID();
@@ -1626,7 +1697,14 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                         break;
                     }
                     case DATA_IRON_JUGGERNAUT_PAST_EVENT:
-                        ironJuggernautPastEvent = data;
+                        // Old saves already use DONE for the kill. SPECIAL records that Tyrande's scene finished.
+                        if (data == SPECIAL && ironJuggernautPastEvent == IN_PROGRESS)
+                        {
+                            ironJuggernautPastEvent = SPECIAL;
+                            FinishIronJuggernautOutro();
+                        }
+                        else if (data == DONE && ironJuggernautPastEvent == NOT_STARTED)
+                            ironJuggernautPastEvent = DONE;
                         break;
                     case DATA_THOK_BLOODTHIRSTY_PRE_EVENT:
                         thokBloodthirstyPreEvent = data;
@@ -2087,9 +2165,9 @@ class instance_siege_of_orgrimmar : public InstanceMapScript
                     loadStream >> temp; // Event Past Sha of Pride
                     shaofPridePastEvent = temp;
                     SetData(DATA_SHA_OF_PRIDE_PAST_EVENT, shaofPridePastEvent);
-                    loadStream >> temp; // Event Past Iron Juggernaut
-                    ironJuggernautPastEvent = temp;
-                    SetData(DATA_IRON_JUGGERNAUT_PAST_EVENT, ironJuggernautPastEvent);
+                    loadStream >> ironJuggernautPastEvent; // Event Past Iron Juggernaut
+                    if (ironJuggernautPastEvent == IN_PROGRESS)
+                        ironJuggernautPastEvent = DONE;
                     loadStream >> temp; // Event Forward Thok Bloodthirsty
                     thokBloodthirstyPreEvent = temp;
                     SetData(DATA_THOK_BLOODTHIRSTY_PRE_EVENT, thokBloodthirstyPreEvent);

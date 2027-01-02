@@ -2866,7 +2866,7 @@ void SpellMgr::LoadSpellInfoCustomAttributes()
                 case 6785: // Ravage
                 case 21987: // Lash of Pain
                 case 58563: // Assassinate Restless Lookout
-                    //spellInfo->AttributesCu |= SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET;
+                    spellInfo->AttributesCu |= SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET;
                     break;
                 case 26029: // Dark Glare
                 case 37433: // Spout
@@ -7295,6 +7295,8 @@ void SpellMgr::LoadSpellInfoCorrections()
                     break;
                 case 148962: // Blade Salvo
                     spellInfo->Effects[EFFECT_0].TargetA = TARGET_DEST_DEST_RANDOM;
+                    // The scene script supplies the destination. Skip the 50,000-yard random offset before that hook runs.
+                    spellInfo->Effects[EFFECT_0].RadiusEntry = nullptr;
                     break;
                 case 145730: // Resistance Totem Eff
                     spellInfo->Effects[EFFECT_0].TargetB = TARGET_DEST_DYNOBJ_ALLY;

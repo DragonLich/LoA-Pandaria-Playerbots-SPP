@@ -1076,7 +1076,7 @@ struct npc_lingering_corruption : public customCreatureAI
 
     void JustDied(Unit* /*killer*/) override
     {
-        //DoCast(me, SPELL_CORRUPTED_TOUCH);
+        DoCast(me, SPELL_CORRUPTED_TOUCH);
     }
 
     void UpdateAI(uint32 diff) override
@@ -1411,7 +1411,8 @@ struct npc_siege_of_orgrimmar_voljin : public customCreatureAI
         {
             case ACTION_START_INTRO:
             {
-                if (hasPreEventInit)
+                InstanceScript* instance = me->GetInstanceScript();
+                if (hasPreEventInit || (instance && instance->GetBossState(DATA_IRON_JUGGERNAUT) == DONE))
                     break;
                 
                 hasPreEventInit = true;
@@ -1510,6 +1511,7 @@ struct npc_siege_of_orgrimmar_voljin : public customCreatureAI
 
                 break;
             case ACTION_IRON_JUGGERNAUT_DEFEAT:
+                scheduler.CancelAll();
                 Talk(TALK_SPECIAL_2);
                 me->GetMotionMaster()->MovePoint(0, blackSpearLeadersPosDefeat[0]);
 
@@ -1590,9 +1592,6 @@ struct npc_siege_of_orgrimmar_tyrande : public customCreatureAI
                 .Schedule(Milliseconds(delay += 3500), [this](TaskContext context)
             {
                 Talk(TALK_SPECIAL_1);
-
-                if (me->GetInstanceScript() && me->GetInstanceScript()->GetData64(GO_THE_GATES_OF_ORGRIMMAR))
-                    me->GetInstanceScript()->HandleGameObject(me->GetInstanceScript()->GetGuidData(GO_THE_GATES_OF_ORGRIMMAR), true, NULL);
             });
 
             scheduler
@@ -1604,6 +1603,7 @@ struct npc_siege_of_orgrimmar_tyrande : public customCreatureAI
 
                 for (auto&& itr : korkronsList)
                 {
+                    itr->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_NPC);
                     GetPositionWithDistInOrientation(itr, 50.0f, itr->GetOrientation(), x, y);
                     itr->GetMotionMaster()->MovePoint(0, x, y, 26.03f, 0.0f);
                 }
@@ -1620,6 +1620,8 @@ struct npc_siege_of_orgrimmar_tyrande : public customCreatureAI
                 .Schedule(Milliseconds(delay += 4000), [this](TaskContext context)
             {
                 Talk(TALK_SPECIAL_2);
+                if (InstanceScript* instance = me->GetInstanceScript())
+                    instance->SetData(DATA_IRON_JUGGERNAUT_PAST_EVENT, SPECIAL);
             });
         }
     }

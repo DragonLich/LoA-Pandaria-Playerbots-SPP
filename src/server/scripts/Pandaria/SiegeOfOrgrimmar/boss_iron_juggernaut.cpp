@@ -357,8 +357,6 @@ public:
             if (instance)
             {
                 instance->SendEncounterUnit(ENCOUNTER_FRAME_DISENGAGE, me);
-                if (Creature* voljin = ObjectAccessor::GetCreature(*me, instance->GetGuidData(NPC_VOLJIN)))
-                    voljin->AI()->DoAction(ACTION_IRON_JUGGERNAUT_DEFEAT);
                 instance->SetData(DATA_IRON_JUGGERNAUT_PAST_EVENT, DONE);
             }
         }
