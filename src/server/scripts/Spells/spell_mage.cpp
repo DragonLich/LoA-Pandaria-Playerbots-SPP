@@ -72,7 +72,7 @@ enum MageSpells
     SPELL_MAGE_RETIRED_GLACIAL_RUPTURE           = 170123,
     SPELL_MAGE_BATTLEMAGE_PENDING                = 170124,
     SPELL_MAGE_BATTLEMAGE_CHARGES                = 170125,
-    SPELL_MAGE_BATTLEMAGE_OFFHAND                = 170126,
+    SPELL_MAGE_GLACIAL_SCYTHE                    = 170126,
     SPELL_MAGE_GLACIAL_BLIZZARD                  = 170127,
     SPELL_MAGE_GLACIAL_BLIZZARD_DAMAGE           = 170128,
     SPELL_MAGE_GLACIAL_ICY_VEINS_HASTE           = 170129,
@@ -1189,7 +1189,7 @@ namespace
             caster.CastSpell(&caster, spell, true);
     }
 
-    void EmpowerBattlemageOffhand(Unit& caster)
+    void AddBattlemageImbue(Unit& caster)
     {
         if (IsBattlemageActive(caster) && HasBattlemageBlade(*caster.ToPlayer(), OFF_ATTACK))
             AddBattlemageStack(caster, SPELL_MAGE_BATTLEMAGE_PENDING);
@@ -1228,6 +1228,7 @@ private:
 
         bool const active = eligible && mage->HasAura(SPELL_MAGE_BATTLEMAGE_STANCE);
         UpdateAbility(*mage, SPELL_MAGE_BATTLEMAGE_STRIKE, active);
+        UpdateAbility(*mage, SPELL_MAGE_GLACIAL_SCYTHE, active);
         UpdateAbility(*mage, SPELL_MAGE_GLACIAL_BLIZZARD, active && mage->HasSpell(SPELL_MAGE_BLIZZARD));
         UpdateAbility(*mage, SPELL_MAGE_RETIRED_GLACIAL_RUPTURE, false);
 
@@ -1318,40 +1319,10 @@ class spell_mage_battlemage_stance : public AuraScript
         }
     }
 
-    bool CheckOffhand(ProcEventInfo& eventInfo)
-    {
-        constexpr uint32 offhandAuto = PROC_FLAG_DONE_MELEE_AUTO_ATTACK | PROC_FLAG_DONE_OFFHAND_ATTACK;
-        Unit* mage = GetUnitOwner();
-        return (eventInfo.GetTypeMask() & offhandAuto) == offhandAuto &&
-            eventInfo.GetDamageInfo() && eventInfo.GetDamageInfo()->GetDamage() > 0 &&
-            mage->HasAura(SPELL_MAGE_BATTLEMAGE_PENDING) && IsBattlemageActive(*mage);
-    }
-
-    void HandleOffhand(AuraEffect const*, ProcEventInfo& eventInfo)
-    {
-        PreventDefaultAction();
-        Unit* mage = GetUnitOwner();
-        Aura* pending = mage->GetAura(SPELL_MAGE_BATTLEMAGE_PENDING);
-        if (!pending)
-            return;
-
-        uint8 const stacks = pending->GetStackAmount();
-        if (stacks > 1)
-            pending->SetStackAmount(stacks - 1);
-        else
-            mage->RemoveAurasDueToSpell(SPELL_MAGE_BATTLEMAGE_PENDING);
-
-        AddBattlemageStack(*mage, SPELL_MAGE_BATTLEMAGE_CHARGES);
-        if (Unit* target = eventInfo.GetActionTarget(); target && target->IsAlive())
-            mage->CastSpell(target, SPELL_MAGE_BATTLEMAGE_OFFHAND, true);
-    }
-
     void Register() override
     {
         OnEffectApply += AuraEffectApplyFn(spell_mage_battlemage_stance::Enable, EFFECT_0, SPELL_AURA_MOD_ATTACK_POWER, AURA_EFFECT_HANDLE_REAL);
         OnEffectRemove += AuraEffectRemoveFn(spell_mage_battlemage_stance::Disable, EFFECT_0, SPELL_AURA_MOD_ATTACK_POWER, AURA_EFFECT_HANDLE_REAL);
-        DoCheckProc += AuraCheckProcFn(spell_mage_battlemage_stance::CheckOffhand);
-        OnEffectProc += AuraEffectProcFn(spell_mage_battlemage_stance::HandleOffhand, EFFECT_1, SPELL_AURA_DUMMY);
     }
 };
 
@@ -1400,24 +1371,60 @@ class spell_mage_battlemage_strike : public SpellScript
     }
 };
 
-class spell_mage_battlemage_offhand : public SpellScript
+class spell_mage_glacial_scythe : public SpellScript
 {
-    PrepareSpellScript(spell_mage_battlemage_offhand);
+    PrepareSpellScript(spell_mage_glacial_scythe);
+
+    bool convertedImbue = false;
+
+    SpellCastResult CheckScythe()
+    {
+        Unit& caster = *GetCaster();
+        SpellCastResult const result = CheckBattlemageMeleeCast(caster, GetExplTargetUnit());
+        if (result != SPELL_CAST_OK)
+            return result;
+
+        Player const& mage = *caster.ToPlayer();
+        if (!HasBattlemageBlade(mage, OFF_ATTACK))
+            return SPELL_FAILED_EQUIPPED_ITEM_CLASS_OFFHAND;
+        if (!mage.HasAura(SPELL_MAGE_BATTLEMAGE_PENDING))
+            return SPELL_FAILED_CASTER_AURASTATE;
+        return SPELL_CAST_OK;
+    }
 
     void SelectCleave(std::list<WorldObject*>& targets)
     {
-        if (!HasIcyVeins(*GetCaster()))
-        {
-            targets.clear();
-            return;
-        }
-
         FilterBattlemageCleave(targets, GetExplTargetUnit(), GetSpellInfo()->Effects[EFFECT_2].BasePoints);
+    }
+
+    void ScaleDamage(SpellEffIndex effectIndex)
+    {
+        float const attackPower = GetCaster()->GetTotalAttackPowerValue(BASE_ATTACK);
+        float const coefficient = effectIndex == EFFECT_0 ? 2.5f : 1.3f;
+        SetEffectValue(GetEffectValue() + static_cast<int32>(attackPower * coefficient));
+    }
+
+    void ConvertImbue()
+    {
+        if (convertedImbue || GetHitResult() != SPELL_MISS_NONE || GetHitDamage() <= 0)
+            return;
+
+        Unit& caster = *GetCaster();
+        if (Aura* pending = caster.GetAura(SPELL_MAGE_BATTLEMAGE_PENDING))
+        {
+            convertedImbue = true;
+            pending->ModStackAmount(-1);
+            AddBattlemageStack(caster, SPELL_MAGE_BATTLEMAGE_CHARGES);
+        }
     }
 
     void Register() override
     {
-        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_mage_battlemage_offhand::SelectCleave, EFFECT_1, TARGET_UNIT_CONE_ENEMY_104);
+        OnCheckCast += SpellCheckCastFn(spell_mage_glacial_scythe::CheckScythe);
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_mage_glacial_scythe::SelectCleave, EFFECT_1, TARGET_UNIT_CONE_ENEMY_104);
+        OnEffectLaunchTarget += SpellEffectFn(spell_mage_glacial_scythe::ScaleDamage, EFFECT_0, SPELL_EFFECT_SCHOOL_DAMAGE);
+        OnEffectLaunchTarget += SpellEffectFn(spell_mage_glacial_scythe::ScaleDamage, EFFECT_1, SPELL_EFFECT_SCHOOL_DAMAGE);
+        AfterHit += SpellHitFn(spell_mage_glacial_scythe::ConvertImbue);
     }
 };
 
@@ -1592,7 +1599,7 @@ class spell_mage_ice_lance : public SpellScript
         {
             m_fingersOfFrost = true;
             fingers->ModStackAmount(-1);
-            EmpowerBattlemageOffhand(*GetCaster());
+            AddBattlemageImbue(*GetCaster());
         }
 
         if (GetCaster()->HasAura(SPELL_MAGE_MASTERY_ICICLES))
@@ -3110,7 +3117,7 @@ class spell_frostfire_bolt : public SpellScript
             }
 
             GetCaster()->RemoveAura(brainFreez);
-            EmpowerBattlemageOffhand(*GetCaster());
+            AddBattlemageImbue(*GetCaster());
 
             if (Aura const* bonus = GetCaster()->GetAura(SPELL_MAGE_T16_4P_BONUS))
                 if (roll_chance_i(bonus->GetSpellInfo()->Effects[EFFECT_1].CalcValue(GetCaster())))
@@ -3595,7 +3602,7 @@ void AddSC_mage_spell_scripts()
     new aura_script<spell_mage_battlemage_stance>("spell_mage_battlemage_stance");
     new spell_script<spell_mage_battlemage_frostbolt>("spell_mage_battlemage_frostbolt");
     new spell_script<spell_mage_battlemage_strike>("spell_mage_battlemage_strike");
-    new spell_script<spell_mage_battlemage_offhand>("spell_mage_battlemage_offhand");
+    new spell_script<spell_mage_glacial_scythe>("spell_mage_battlemage_offhand");
     new spell_script<spell_mage_glacial_cone_of_cold>("spell_mage_glacial_cone_of_cold");
     new spell_script<spell_mage_glacial_blizzard>("spell_mage_glacial_blizzard");
     new aura_script<spell_mage_glacial_blizzard_periodic>("spell_mage_glacial_blizzard_periodic");
